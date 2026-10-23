@@ -40,7 +40,7 @@ TICO_DIR="$ROOT_DIR/tico"
 JOBS="${BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 # NACP version, and the version RetroAchievements sees in the User-Agent
-APP_VERSION="3.0.0"
+APP_VERSION="3.0.2"
 
 # Vulkan when the Mesa has NVK's loaderless libvulkan.a.
 NVK_SRC="$MESA_SDK/lib/libvulkan.a"
