@@ -260,16 +260,6 @@ static void PresentGLFromCore(unsigned width, unsigned height)
 // Switch
 //==============================================================================
 
-static void ApplySwitchPerformanceProfile()
-{
-    Result rcNormal = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x92220007);
-    Result rcBoost = apmSetPerformanceConfiguration(ApmPerformanceMode_Boost, 0x92220008);
-    if (R_FAILED(rcNormal) || R_FAILED(rcBoost))
-        LOG_WARN("HOME", "Switch performance profile failed (normal=0x%x boost=0x%x)", rcNormal, rcBoost);
-    else
-        LOG_INFO("HOME", "Applied Switch performance profile");
-}
-
 static void PinCurrentThreadToCore(int core, const char *label)
 {
     Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
@@ -2188,7 +2178,6 @@ int main(int argc, char *argv[])
         ChainloadTico();
         ShutdownAndLeave();
     }
-    ApplySwitchPerformanceProfile();
     PinCurrentThreadToCore(2, "main/render");
     UpdateScreenMode();
 
