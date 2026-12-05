@@ -2,6 +2,7 @@
 /// @brief mupen64plus for the tico frontend. See TicoCore.h.
 
 #include "TicoCore.h"
+extern "C" void wo_game_loaded() __attribute__((weak));
 #include "TicoSession.h"
 #include "TicoConfig.h"
 #include "TicoLogger.h"
@@ -875,6 +876,7 @@ bool TicoCore::LoadGame(const std::string &path)
                    m_aspectRatio, m_gliden64 ? "GLideN64" : "paraLLEl-RDP");
 
     m_gameLoaded = true;
+    if (wo_game_loaded) wo_game_loaded();
     LoadSaveData();
     {
         // what the files hold now; the game's changes are written from here

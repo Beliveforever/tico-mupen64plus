@@ -23,7 +23,7 @@
 #include "aligned_alloc.hpp"
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__SWITCH__)
 #include <malloc.h>
 #endif
 
@@ -33,6 +33,8 @@ void *memalign_alloc(size_t boundary, size_t size)
 {
 #if defined(_WIN32)
     return _aligned_malloc(size, boundary);
+#elif defined(__SWITCH__)
+    return memalign(boundary, size);
 #elif defined(_ISOC11_SOURCE)
     return aligned_alloc(boundary, (size + boundary - 1) & ~(boundary - 1));
 #elif (_POSIX_C_SOURCE >= 200112L) || (_XOPEN_SOURCE >= 600)
@@ -69,7 +71,7 @@ void memalign_free(void *ptr)
 {
 #if defined(_WIN32)
     _aligned_free(ptr);
-#elif !defined(_ISOC11_SOURCE) && !((_POSIX_C_SOURCE >= 200112L) || (_XOPEN_SOURCE >= 600))
+#elif !defined(__SWITCH__) && !defined(_ISOC11_SOURCE) && !((_POSIX_C_SOURCE >= 200112L) || (_XOPEN_SOURCE >= 600))
     if (ptr != nullptr)
     {
         void **p = (void **) ptr;

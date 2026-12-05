@@ -103,10 +103,13 @@ NVK_ARCHIVE="$NVK_CACHE/libvulkan_nvk.a"
 if [ ! -f "$NVK_ARCHIVE" ] || [ "$NVK_SRC" -nt "$NVK_ARCHIVE" ]; then
     aarch64-none-elf-nm -g --defined-only "$NVK_SRC" 2>/dev/null \
         | awk '$3 ~ /^vk[A-Z]/ {print $3}' | sort -u > "$NVK_CACHE/libvulkan_nvk.syms"
-    aarch64-none-elf-objcopy --localize-symbols="$NVK_CACHE/libvulkan_nvk.syms" "$NVK_SRC" "$NVK_ARCHIVE"
+    # llvm-objcopy can rewrite unified archives with duplicate member names on MSYS2.
+    objcopy=$(command -v llvm-objcopy || command -v aarch64-none-elf-objcopy)
+    "$objcopy" --localize-symbols="$NVK_CACHE/libvulkan_nvk.syms" "$NVK_SRC" "$NVK_ARCHIVE.tmp"
     # Mesa merges NVK's archives with the host ar, which leaves the Rust
     # members out of the symbol index; rebuild it with the devkitA64 archiver.
-    aarch64-none-elf-ranlib "$NVK_ARCHIVE"
+    aarch64-none-elf-ranlib "$NVK_ARCHIVE.tmp"
+    mv -f "$NVK_ARCHIVE.tmp" "$NVK_ARCHIVE"
 fi
 fi
 
@@ -139,6 +142,7 @@ COMMON_FLAGS="$COMMON_FLAGS -I$PARALLEL_RDP/volk -I$PARALLEL_RDP/vulkan-headers/
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/custom -I$ROOT_DIR/mupen64plus-core/src -I$ROOT_DIR/mupen64plus-core/src/api -I$ROOT_DIR/mupen64plus-core/subprojects/md5"
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/rcheevos/include -DRC_CLIENT_SUPPORTS_HASH"
 COMMON_FLAGS="$COMMON_FLAGS -specs=$LIBNX/switch.specs"
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_TICO -I$ROOT_DIR/../woplay-mgba/tico/deps/usbhsfs/include"; fi
 CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fvisibility-inlines-hidden -fno-rtti -fno-exceptions"
 
 TICO_SOURCES=(
@@ -192,12 +196,19 @@ LIBS="$LIBS -lSDL2_mixer -lmpg123 -lmodplug -lopusfile -lopus -lvorbisidec -logg
 LIBS="$LIBS -lEGL"
 [ -f "$MESA_SDK/lib/libGL.a" ] && LIBS="$LIBS -lGL"
 LIBS="$LIBS -lglapi"
-for lib in mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig expat; do
+for lib in mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig; do
     [ -f "$MESA_SDK/lib/lib$lib.a" ] && LIBS="$LIBS -l$lib"
 done
+if [ -f "$MESA_SDK/lib/libexpat.a" ] || [ -f "$PORTLIBS/lib/libexpat.a" ]; then
+    LIBS="$LIBS -lexpat"
+fi
 [ -f "$MESA_SDK/lib/libdrm_nouveau.a" ] || [ -f "$PORTLIBS/lib/libdrm_nouveau.a" ] && LIBS="$LIBS -ldrm_nouveau"
 LIBS="$LIBS -lcurl -lsodium -lmbedtls -lmbedx509 -lmbedcrypto -larchive -lbz2 -llzma -llz4 -lz -lzstd"
 LIBS="$LIBS -lusbhsfs -lusbntfs -lnx -lm -lstdc++ -lpthread"
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    LINK_FLAGS="$LINK_FLAGS -Wl,--wrap=main,--wrap=envSetNextLoad -L$ROOT_DIR/../woplay-mgba/tico/deps/usbhsfs/lib"
+    LIBS="$LIBS -L$WOPLAY_NATIVE_BUILD -L$WOPLAY_NATIVE_BUILD/sdk $WOPLAY_NATIVE_BUILD/tico-menu.o -lexpat -lzstd -lwoplay_tico -lwoplay_native -lgbs_emulation -lgbs_core_common -lmbedcrypto"
+fi
 
 "$CXX" $LINK_FLAGS "${OBJS[@]}" "$CORE_LIB" "${GLSLANG_LIBS[@]}" \
     -Wl,--start-group $NVK_ARCHIVE $LIBS -Wl,--end-group -o "$ELF"
@@ -267,7 +278,7 @@ if [ -d "$MODULE_OUT/gamelists" ]; then
     gzip -f -9 "$MODULE_OUT"/gamelists/*.json 2>/dev/null || true
 fi
 BUNDLE="$BUILD_DIR/tico-$MODULE_ID-module.zip"
-( cd "$BUILD_DIR/module" && zip -qr "$BUNDLE" "$MODULE_ID" )
+( cd "$BUILD_DIR/module" && cmake -E tar cf "$BUNDLE" --format=zip -- "$MODULE_ID" )
 
 echo "======================================"
 echo "Build successful!"

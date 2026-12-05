@@ -1,6 +1,10 @@
 /// @file TicoLogger.h
 /// @brief Category-filtered logging system with file output on Switch
 #pragma once
+#if defined(WOPLAY_HOST) || defined(WOPLAY_TICO)
+extern "C" bool woplay_core_log_enabled(int);
+extern "C" void woplay_core_log(int,const char*,const char*);
+#endif
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +51,7 @@ public:
 
   void Log(Level level, const char *category, uint32_t flags,
            const char *format, ...) {
-#ifdef DISABLE_LOGGING
+#if defined(DISABLE_LOGGING) && !defined(WOPLAY_HOST) && !defined(WOPLAY_TICO)
     return;
 #endif
     if (flags & SwitchOnly) {
@@ -60,7 +64,16 @@ public:
       return;
     }
 
-#ifdef __SWITCH__
+#if defined(WOPLAY_HOST) || defined(WOPLAY_TICO)
+    int severity=static_cast<int>(level)+1;
+    if(!woplay_core_log_enabled(severity))return;
+    char message[4096]{};
+    va_list args;
+    va_start(args,format);
+    vsnprintf(message,sizeof(message),format,args);
+    va_end(args);
+    woplay_core_log(severity,category,message);
+#elif defined(__SWITCH__)
     if (!m_file) {
       mkdir("sdmc:/tico", 0777);
       mkdir("sdmc:/tico/debug", 0777);
@@ -95,6 +108,9 @@ public:
 
   void StartNewLogFile() {
 #if defined(__SWITCH__) && !defined(DISABLE_LOGGING)
+#ifdef WOPLAY_TICO
+    return;
+#endif
     ResetLogFile();
     mkdir("sdmc:/tico", 0777);
     mkdir("sdmc:/tico/debug", 0777);
@@ -122,7 +138,7 @@ public:
   void CloseLogFile() { ResetLogFile(); }
 
   bool ShouldLog(Level level) const {
-#ifdef DISABLE_LOGGING
+#if defined(DISABLE_LOGGING) && !defined(WOPLAY_HOST) && !defined(WOPLAY_TICO)
     return false;
 #endif
     return static_cast<int>(level) >= static_cast<int>(m_minLevel);
@@ -195,7 +211,7 @@ private:
 /// @name Log macros
 /// @brief Convenience macros with category filtering
 /// @{
-#ifdef DISABLE_LOGGING
+#if defined(DISABLE_LOGGING) && !defined(WOPLAY_HOST) && !defined(WOPLAY_TICO)
 #define LOG_DEBUG(cat, ...)                                                    \
   do {                                                                         \
   } while (0)
