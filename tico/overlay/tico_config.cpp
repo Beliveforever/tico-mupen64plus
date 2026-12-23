@@ -214,7 +214,7 @@ bool ParseOption(Catalogue& catalogue, const nlohmann::json& source, OptionDef& 
         option.type = OptionType::Toggle;
     } else if (type == "enum") {
         option.type = OptionType::Choice;
-    } else if (type == "string") {
+    } else if (type == "string" || type == "binding") {
         option.type = OptionType::Text;
     } else {
         // actions and anything newer are tico's own

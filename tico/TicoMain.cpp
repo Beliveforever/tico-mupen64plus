@@ -25,6 +25,10 @@
 #include "overlay/imgui_overlay.h"
 #include "overlay/overlay_ui.h"
 #include "overlay/tico_config.h"
+#ifdef WOPLAY_TICO
+#include "../woplay-sdk/tools/cores/native/native_game.h"
+#include "../woplay-sdk/tools/cores/native/tico_glass.h"
+#endif
 #include "overlay/translation_manager.h"
 
 #include <SDL.h>
@@ -103,6 +107,10 @@ static void RelaunchSelf(const std::vector<std::string> &args);
 
 // Quick menu
 static bool g_menuOpen = false;
+static bool g_waitForRelease = false;
+#ifdef WOPLAY_TICO
+static const char *g_launchError = nullptr;
+#endif
 static bool g_overlayReady = false;
 static bool g_toggleHeld = false;
 static uint32_t g_navHeldPrev = 0;
@@ -541,6 +549,10 @@ static void RelaunchSelf(const std::vector<std::string> &args)
 
 static void ChainloadTico()
 {
+#ifdef WOPLAY_TICO
+    // wo_finish schedules the session's return target after the emulator stops.
+    return;
+#endif
     const char *primaryNro = "sdmc:/switch/tico.nro";
     const char *fallbackNro = "sdmc:/switch/tico/tico.nro";
     const char *targetNro = nullptr;
@@ -571,7 +583,6 @@ static void ChainloadTico()
 static std::string StatePath(int slot)
 {
     const std::string dir = TicoConfig::StatesPath();
-    TicoConfig::MakeDirs(dir);
     std::string romName = g_core ? g_core->GetGamePath() : std::string();
     const size_t lastSlash = romName.find_last_of("/\\");
     if (lastSlash != std::string::npos)
@@ -596,6 +607,10 @@ static bool ReadShownFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t
 #endif
     return TicoGL::ReadFrameRGBA(g_shownFrame.slot, rgba, width, height);
 }
+
+#ifdef WOPLAY_TICO
+std::string WoPlayStatePath(int slot) { return StatePath(slot); }
+#endif
 
 // Saves the frame on screen beside a save state, shrunk to fit 256x192 (box
 // filtered), just big enough for the Save/Load State panel.
@@ -662,6 +677,10 @@ static bool LoadStateNow(int slot)
 static bool g_autoSaved = false;
 static void AutoSaveState()
 {
+#ifdef WOPLAY_TICO
+    if (strcmp(wo_option("auto_save_on_exit", "disabled"), "enabled") != 0)
+        return;
+#endif
     if (!g_core || !g_core->IsRunning() || g_autoSaved)
         return;
     g_autoSaved = true;
@@ -678,6 +697,10 @@ static void OfferResume()
     g_offerResume = false;
     // tico's General > Quick Menu Tip: shown once the game runs smoothly
     OverlayUI::ShowQuickMenuTip();
+#ifdef WOPLAY_TICO
+    // Load the previous auto slot through WoPlay's Load page on request.
+    return;
+#endif
     struct stat st;
     if (!g_core || g_core->IsHardcoreActive() ||
         stat(StatePath(OverlayUI::kAutoStateSlot - 1).c_str(), &st) != 0)
@@ -979,6 +1002,7 @@ static void CloseMenu()
     if (!g_menuOpen)
         return;
     g_menuOpen = false;
+    g_waitForRelease = true;
     ImGuiOverlay::SetVisible(false);
     g_audio.SetPaused(false);
 }
@@ -1163,7 +1187,7 @@ static constexpr uint32_t SwitchBit(SwitchButton button)
     return 1u << static_cast<unsigned>(button);
 }
 
-static uint32_t SwitchBitFor(const std::string &name)
+static uint32_t SingleButton(const std::string &name)
 {
     static const std::pair<const char *, SwitchButton> kNames[] = {
         {"A", SwitchButton::A}, {"B", SwitchButton::B}, {"X", SwitchButton::X},
@@ -1178,6 +1202,27 @@ static uint32_t SwitchBitFor(const std::string &name)
         if (name == entry.first)
             return SwitchBit(entry.second);
     return 0; // "None"
+}
+
+static uint32_t SwitchBitFor(const std::string &binding)
+{
+    uint32_t mask = 0;
+    const std::string chord = binding.substr(0, binding.find('|'));
+    size_t from = 0;
+    while (from < chord.size()) {
+        const size_t end = chord.find('+', from);
+        const auto bit = SingleButton(chord.substr(from, end - from));
+        if (!bit) return 0;
+        mask |= bit;
+        if (end == std::string::npos) break;
+        from = end + 1;
+    }
+    return mask;
+}
+
+static bool Pressed(uint32_t held, uint32_t chord)
+{
+    return chord && (held & chord) == chord;
 }
 
 // SDL names buttons by position (Xbox layout): its B is the Switch A, its A
@@ -1269,7 +1314,7 @@ static void StickToN64(int16_t x, int16_t y, int8_t &outX, int8_t &outY)
 static uint32_t UpdateFastForward(SDL_GameController *pad)
 {
     const uint32_t button = SwitchBitFor(OverlayConfig::GetConfigValue("fast_forward_hotkey", "None"));
-    const bool down = pad && button && (SwitchButtonsHeld(pad) & button);
+    const bool down = pad && Pressed(SwitchButtonsHeld(pad), button);
     bool active;
     if (OverlayConfig::GetConfigValue("fast_forward_mode", "hold") == "toggle")
     {
@@ -1285,7 +1330,7 @@ static uint32_t UpdateFastForward(SDL_GameController *pad)
     if (!active)
         g_ffFrameBudget = 0.0f;
     g_audio.SetFastForward(active);
-    return button;
+    return down ? button : 0;
 }
 
 static void StopFastForward()
@@ -1337,8 +1382,13 @@ static void FeedPads(SDL_GameController *const *controllers, int count)
         uint32_t buttons = 0;
         for (const ButtonMapping &mapping : kButtonMappings)
         {
+#ifdef WOPLAY_TICO
+            const std::string key = p ? "p" + std::to_string(p + 1) + "_" + mapping.key : mapping.key;
+            const uint32_t bit = SwitchBitFor(wo_option(key.c_str(), mapping.fallback));
+#else
             const uint32_t bit = SwitchBitFor(OverlayConfig::GetConfigValue(mapping.key, mapping.fallback));
-            if (held & bit)
+#endif
+            if (Pressed(held, bit))
                 buttons |= mapping.n64;
         }
         const int16_t rx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
@@ -1825,11 +1875,45 @@ static void HandleInput()
     SDL_GameController *pad = count > 0 ? controllers[0] : nullptr;
     if (pad && g_overlayReady)
     {
+#ifdef WOPLAY_TICO
+        const auto held = SwitchButtonsHeld(pad);
+        if (g_waitForRelease) {
+            g_waitForRelease = held != 0;
+            ReleaseAllPads();
+            return;
+        }
+        const bool toggle = Pressed(held, SwitchBitFor(wo_option("menu_hotkey", "ZL+ZR"))) ||
+            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
+        if (!toggle && !g_menuOpen && g_core && held) {
+            const bool save = Pressed(held, SwitchBitFor(wo_option("quick_save_hotkey", "StickR+A")));
+            const bool load = Pressed(held, SwitchBitFor(wo_option("quick_load_hotkey", "StickR+B")));
+            const bool shot = Pressed(held, SwitchBitFor(wo_option("screenshot_hotkey", "StickR+X")));
+            if (save || load || shot) {
+                ReleaseAllPads();
+                g_waitForRelease = true;
+                if (save || load) {
+                    const bool ok = save ? SaveStateNow(0) : !g_core->IsHardcoreActive() && LoadStateNow(0);
+                    OverlayUI::ShowToast(TrFormat(save ? (ok ? "emulator_state_saved" : "emulator_save_failed") :
+                                                        (ok ? "emulator_state_loaded" : "emulator_load_failed"), 1));
+                } else {
+                    std::vector<uint8_t> pixels;
+                    uint32_t w=0, h=0;
+                    const std::string dir = std::string(wo_screenshot_dir()) + "/";
+                    TicoConfig::MakeDirs(dir);
+                    const auto path = dir + std::to_string(std::time(nullptr)) + ".png";
+                    const bool ok = ReadShownFrame(pixels, w, h) && stbi_write_png(path.c_str(), w, h, 4, pixels.data(), w*4);
+                    OverlayUI::ShowToast(ok ? "截图已保存" : "截图失败");
+                }
+                return;
+            }
+        }
+#else
         // Guide, or Plus+Minus, opens the menu and closes it again.
         const bool start = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
         const bool select = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK);
         const bool guide = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
         const bool toggle = guide || (start && select);
+#endif
         // the library stays open while no game runs
         if (toggle && !g_toggleHeld && g_core)
         {
@@ -2075,7 +2159,9 @@ extern "C" void parallel_rsp_release_jit(void);
 [[noreturn]] static void LeaveProcess()
 {
     parallel_rsp_release_jit();
+#ifndef WOPLAY_TICO
     LogMemoryMap();
+#endif
     LOG_INFO("HOME", "Clean exit");
     Logger::Instance().CloseLogFile();
     __libnx_exit(0);
@@ -2093,6 +2179,9 @@ extern "C" void parallel_rsp_release_jit(void);
 
     CloseControllers();
     LOG_INFO("HOME", "cleanup: renderer");
+#ifdef WOPLAY_TICO
+    wo_glass_shutdown();
+#endif
     ShutdownRenderer();
     if (ImGui::GetCurrentContext())
         ImGui::DestroyContext();
@@ -2104,6 +2193,10 @@ extern "C" void parallel_rsp_release_jit(void);
     LOG_INFO("HOME", "cleanup: network");
     curl_global_cleanup();
     socketExit();
+#ifdef WOPLAY_TICO
+    wo_tico_commit();
+    wo_finish(g_launchError);
+#endif
     romfsExit();
     appletUnlockExit();
     LeaveProcess();
@@ -2165,7 +2258,11 @@ int main(int argc, char *argv[])
 
     // the renderer is picked in tico's settings and holds for this run
     OverlayConfig::ReloadConfig();
+#ifdef WOPLAY_TICO
+    TicoRenderer::Select(TicoRenderer::FromSetting(wo_option("tico_renderer", "vk")));
+#else
     TicoRenderer::Select(TicoRenderer::FromSetting(OverlayConfig::GetConfigValue("tico_renderer", "vk")));
+#endif
 
     std::string slug, rom, title;
     bool restart = false;
@@ -2175,6 +2272,9 @@ int main(int argc, char *argv[])
 
     if (!InitSDL())
     {
+#ifdef WOPLAY_TICO
+        g_launchError = "SDL initialization failed";
+#endif
         ChainloadTico();
         ShutdownAndLeave();
     }
@@ -2183,6 +2283,9 @@ int main(int argc, char *argv[])
 
     if (!InitImGui() || !InitRenderer(!g_standalone))
     {
+#ifdef WOPLAY_TICO
+        g_launchError = "Renderer initialization failed";
+#endif
         LOG_ERROR("HOME", "Failed to initialize the %s renderer", TicoRenderer::Name());
         ChainloadTico();
         ShutdownAndLeave();
@@ -2197,6 +2300,9 @@ int main(int argc, char *argv[])
         started = StartGame(slug, rom, title);
     if (!started && !g_standalone)
     {
+#ifdef WOPLAY_TICO
+        g_launchError = "Could not start N64 game";
+#endif
         // nothing to show: the renderer may not even exist (Vulkan waits
         // for the game), so go back where the player came from
         LOG_ERROR("HOME", "Could not start %s", rom.c_str());
@@ -2387,6 +2493,9 @@ int main(int argc, char *argv[])
         if (took)
             ReleaseFrame();
 
+#ifdef WOPLAY_TICO
+        wo_game_frame(!g_menuOpen && haveFrame);
+#endif
         if (g_offerResume && fresh)
             OfferResume();
 

@@ -117,7 +117,12 @@ fi
 # Step 4: the frontend
 #------------------------------------------------------------------------------
 echo "--- Step 4: frontend ---"
-rm -rf "$BUILD_DIR"
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    BUILD_DIR="$ROOT_DIR/build/wo-switch"
+    APP_VERSION=1.0.3
+else
+    rm -rf "$BUILD_DIR"
+fi
 mkdir -p "$BUILD_DIR"
 
 CC="$DEVKITA64/bin/aarch64-none-elf-gcc"
@@ -142,7 +147,7 @@ COMMON_FLAGS="$COMMON_FLAGS -I$PARALLEL_RDP/volk -I$PARALLEL_RDP/vulkan-headers/
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/custom -I$ROOT_DIR/mupen64plus-core/src -I$ROOT_DIR/mupen64plus-core/src/api -I$ROOT_DIR/mupen64plus-core/subprojects/md5"
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/rcheevos/include -DRC_CLIENT_SUPPORTS_HASH"
 COMMON_FLAGS="$COMMON_FLAGS -specs=$LIBNX/switch.specs"
-if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_TICO -I$ROOT_DIR/../woplay-mgba/tico/deps/usbhsfs/include"; fi
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_TICO -I$ROOT_DIR/woplay-sdk/host/tico/deps/usbhsfs/include"; fi
 CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fvisibility-inlines-hidden -fno-rtti -fno-exceptions"
 
 TICO_SOURCES=(
@@ -160,9 +165,14 @@ fi
 RCHEEVOS_SOURCES=($(find "$ROOT_DIR/rcheevos/src" -type f -name "*.c" ! -name "rc_client_external.c" ! -name "rc_libretro.c"))
 
 OBJS=()
+: > "$BUILD_DIR/objects.mk"
 compile() { # compiler flags source object
     echo "  $(basename "$3")"
-    $1 $2 -c "$3" -o "$4"
+    if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+        printf '%s: %s\n\t%s %s -MMD -MP -c $< -o $@\n-include %s.d\n' "$4" "$3" "$1" "${2//\"/\\\"}" "${4%.o}" >> "$BUILD_DIR/objects.mk"
+    else
+        $1 $2 -c "$3" -o "$4"
+    fi
     OBJS+=("$4")
 }
 for src in "${TICO_SOURCES[@]}"; do
@@ -182,6 +192,9 @@ done
 #------------------------------------------------------------------------------
 # Step 5: link
 #------------------------------------------------------------------------------
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    make -s -j"$JOBS" -f "$BUILD_DIR/objects.mk" "${OBJS[@]}"
+fi
 echo "--- Step 5: link ---"
 ELF="$BUILD_DIR/tico-mupen64plus.elf"
 LINK_FLAGS="-specs=$LIBNX/switch.specs -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE"
@@ -206,7 +219,7 @@ fi
 LIBS="$LIBS -lcurl -lsodium -lmbedtls -lmbedx509 -lmbedcrypto -larchive -lbz2 -llzma -llz4 -lz -lzstd"
 LIBS="$LIBS -lusbhsfs -lusbntfs -lnx -lm -lstdc++ -lpthread"
 if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
-    LINK_FLAGS="$LINK_FLAGS -Wl,--wrap=main,--wrap=envSetNextLoad -L$ROOT_DIR/../woplay-mgba/tico/deps/usbhsfs/lib"
+    LINK_FLAGS="$LINK_FLAGS -Wl,--wrap=main,--wrap=envSetNextLoad -L$ROOT_DIR/woplay-sdk/host/tico/deps/usbhsfs/lib"
     LIBS="$LIBS -L$WOPLAY_NATIVE_BUILD -L$WOPLAY_NATIVE_BUILD/sdk $WOPLAY_NATIVE_BUILD/tico-menu.o -lexpat -lzstd -lwoplay_tico -lwoplay_native -lgbs_emulation -lgbs_core_common -lmbedcrypto"
 fi
 
@@ -247,6 +260,9 @@ with open(sys.argv[2], "w") as f:
 PY
 fi
 
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    "${WOPLAY_PYTHON:-python3}" "$ROOT_DIR/gbastation/settings.py" "$SETTINGS"
+fi
 ROMFS="$BUILD_DIR/romfs"
 mkdir -p "$ROMFS/module"
 cp -R "$TICO_DIR/fonts" "$TICO_DIR/lang" "$TICO_DIR/assets" "$ROMFS/"
@@ -254,6 +270,7 @@ cp -R "$TICO_DIR/fonts" "$TICO_DIR/lang" "$TICO_DIR/assets" "$ROMFS/"
 # the overlay builds its settings menu from the module's own definition
 cp "$SETTINGS" "$ROMFS/module/"
 "$DEVKITPRO/tools/bin/elf2nro" "$ELF" "$NRO" --nacp="$NACP" --icon="$ROOT_DIR/tico/icon.jpg" --romfsdir="$ROMFS"
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then exit 0; fi
 
 #------------------------------------------------------------------------------
 # Module bundle

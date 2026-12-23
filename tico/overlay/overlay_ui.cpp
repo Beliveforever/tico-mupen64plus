@@ -27,10 +27,11 @@
 #include <imgui.h>
 
 #ifdef WOPLAY_TICO
-#include "../../../GBAStationEX/tools/cores/native/tico_glass.h"
+#include "../../woplay-sdk/tools/cores/native/tico_glass.h"
 extern "C" unsigned long long WoPlayUploadMenuTexture(const unsigned char*,int,int);
 extern "C" void WoPlayReleaseMenuTexture(unsigned long long);
-extern "C" const char* wo_tico_settings();
+#include "../../woplay-sdk/tools/cores/native/native_game.h"
+extern std::string WoPlayStatePath(int slot);
 #endif
 namespace SwitchFrontend::OverlayUI {
 
@@ -1445,7 +1446,7 @@ void RenderSidebar(ImDrawList* dl, ImVec2 menu_pos, ImVec2 menu_size, float item
     }
 }
 
-#include "../../../GBAStationEX/tools/cores/native/tico_pause_cards.inl"
+#include "../../woplay-sdk/tools/cores/native/tico_pause_cards.inl"
 
 void RenderMenu(ImDrawList* dl, ImVec2 display_size, float ease, const std::vector<MenuRow>& rows) {
     if (s_menu == MenuScreen::QuickMenu) { RenderWoPlayCards(dl,display_size,ease,rows); return; }
@@ -2637,12 +2638,27 @@ NavInput ApplyTouch(ImVec2 display_size, int item_count, NavInput nav) {
 } // namespace
 
 #ifdef WOPLAY_TICO
-#include "../../../GBAStationEX/tools/cores/native/tico_glass_page.inl"
+// Slot metadata is stable while paused. Read it once per menu opening.
+static std::string slotImages[kAutoStateSlot];
+static const char* slotImagePaths[kAutoStateSlot];
+static unsigned occupiedSlots;
+static void RefreshWoPlaySlots() {
+    occupiedSlots = 0;
+    for (int i=0; i<kAutoStateSlot; ++i) {
+        if (s_slot_occupied_cb && s_slot_occupied_cb(i+1)) occupiedSlots |= 1u << i;
+        slotImages[i] = WoPlayStatePath(i) + ".png";
+        slotImagePaths[i] = slotImages[i].c_str();
+    }
+}
+static const char* const* WoPlaySlotPreviews() { return slotImagePaths; }
+static unsigned WoPlayOccupiedSlots() { return occupiedSlots; }
+#define WOPLAY_MUPEN64PLUS
+#include "../../woplay-sdk/tools/cores/native/tico_glass_page.inl"
 #endif
 void SetVisible(bool visible) {
 #ifdef WOPLAY_TICO
     if(!visible && s_visible)CloseGlassPage();
-    if(visible && !s_visible)RefreshCheats();
+    if(visible && !s_visible){RefreshCheats(); RefreshWoPlaySlots();}
 #endif
     if (visible && !s_visible) {
         OverlayTranslation::TranslationManager::Instance().Init();
@@ -2839,9 +2855,15 @@ void DrawTipButton(ImDrawList* dl, ImVec2 center, float radius, bool plus, float
 
 // The pill, @p shown of the way up from below the bottom edge (0..1).
 void DrawQuickMenuTip(ImDrawList* dl, ImVec2 display_size, float shown) {
+#ifdef WOPLAY_TICO
+    std::string keys = wo_option("menu_hotkey", "ZL+ZR");
+    keys = keys.substr(0, keys.find('|'));
+    const std::string text = keys + "   打开菜单";
+#else
     // The translation marks where the buttons go with {plus} and {minus}
     const std::string text =
         TrOr("emulator_quick_menu_tip", "Press {plus} and {minus} together to open the quick menu");
+#endif
     struct Piece {
         std::string text;
         int button; // 0 for text, 1 plus, 2 minus

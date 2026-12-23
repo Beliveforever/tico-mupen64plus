@@ -87,7 +87,15 @@ std::string FilenameStem(const std::string &path)
 }
 } // namespace
 
+#ifdef WOPLAY_TICO
+#include "../woplay-sdk/tools/cores/native/native_game.h"
+#endif
 namespace TicoConfig {
+#ifdef WOPLAY_TICO
+std::string SystemPath() { return std::string(wo_system_dir()) + "/"; }
+std::string SavesPath() { return std::string(wo_save_dir()) + "/"; }
+std::string StatesPath() { return std::string(wo_state_dir()) + "/"; }
+#else
 std::string SystemPath()
 {
     // The emulator's own BIOS folder; before 3.0.1 it was named after the
@@ -100,6 +108,7 @@ std::string SystemPath()
 }
 std::string SavesPath() { return tico::UserContentRoot(ContentRoot("tico_saves_path", "sdmc:/tico/saves/"), true) + CURRENT_SLUG + "/"; }
 std::string StatesPath() { return tico::UserContentRoot(ContentRoot("tico_states_path", "sdmc:/tico/states/"), false) + CURRENT_SLUG + "/"; }
+#endif
 
 void MakeDirs(const std::string &path)
 {
@@ -1027,7 +1036,11 @@ void TicoCore::SetPad(unsigned port, bool present, uint32_t buttons, int8_t stic
 //==============================================================================
 static std::string CheatsBase(const std::string &gamePath)
 {
+#ifdef WOPLAY_TICO
+    const std::string dir = std::string(wo_cheat_dir()) + "/";
+#else
     const std::string dir = "sdmc:/tico/cheats/" + TicoConfig::CURRENT_SLUG + "/";
+#endif
     TicoConfig::MakeDirs(dir);
     return dir + FilenameStem(gamePath);
 }
