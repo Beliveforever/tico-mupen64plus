@@ -1,3 +1,6 @@
+#ifdef WOPLAY_TICO
+#include "../../woplay-sdk/tools/cores/native/native_game.h"
+#endif
 // Copyright 2026 Azahar Emulator Project
 // Copyright 2026 Dan | ticoverse.com
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -92,6 +95,12 @@ bool ReadWholeFile(const char* path, std::string& out) {
 }
 
 std::string LoadConfiguredLanguage() {
+#ifdef WOPLAY_TICO
+    const std::string locale = wo_locale();
+    if (locale.rfind("zh", 0)==0) return "Chinese";
+    if (locale.rfind("ja", 0)==0) return "Japanese";
+    if (locale.rfind("en", 0)==0) return "English";
+#endif
     for (const char* path : kGeneralConfigPaths) {
         std::string content;
         if (!tico::ReadConfigFile(path, content)) {

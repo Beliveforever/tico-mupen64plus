@@ -32,6 +32,8 @@ extern "C" unsigned long long WoPlayUploadMenuTexture(const unsigned char*,int,i
 extern "C" void WoPlayReleaseMenuTexture(unsigned long long);
 #include "../../woplay-sdk/tools/cores/native/native_game.h"
 extern std::string WoPlayStatePath(int slot);
+extern void WoPlayBackdrop(WoPauseFrame &);
+extern bool woBindingActive;
 #endif
 namespace SwitchFrontend::OverlayUI {
 
@@ -2645,13 +2647,17 @@ static unsigned occupiedSlots;
 static void RefreshWoPlaySlots() {
     occupiedSlots = 0;
     for (int i=0; i<kAutoStateSlot; ++i) {
-        if (s_slot_occupied_cb && s_slot_occupied_cb(i+1)) occupiedSlots |= 1u << i;
-        slotImages[i] = WoPlayStatePath(i) + ".png";
-        slotImagePaths[i] = slotImages[i].c_str();
+        const auto path = WoPlayStatePath(i);
+        if (!path.empty()) occupiedSlots |= 1u << i;
+        slotImages[i] = path + ".png";
+        slotImagePaths[i] = path.empty() ? nullptr : slotImages[i].c_str();
     }
 }
-static const char* const* WoPlaySlotPreviews() { return slotImagePaths; }
-static unsigned WoPlayOccupiedSlots() { return occupiedSlots; }
+static void WoPlayPauseFrame(WoPauseFrame &frame) {
+    frame.statePreviewPaths = slotImagePaths;
+    frame.occupied = occupiedSlots;
+    WoPlayBackdrop(frame);
+}
 #define WOPLAY_MUPEN64PLUS
 #include "../../woplay-sdk/tools/cores/native/tico_glass_page.inl"
 #endif
@@ -2858,7 +2864,8 @@ void DrawQuickMenuTip(ImDrawList* dl, ImVec2 display_size, float shown) {
 #ifdef WOPLAY_TICO
     std::string keys = wo_option("menu_hotkey", "ZL+ZR");
     keys = keys.substr(0, keys.find('|'));
-    const std::string text = keys + "   打开菜单";
+    if (keys.empty() || keys == "None") keys = "ZL+ZR";
+    const std::string text = keys + (std::string(wo_locale()).rfind("zh",0)==0 ? "   打开菜单" : "   Menu");
 #else
     // The translation marks where the buttons go with {plus} and {minus}
     const std::string text =

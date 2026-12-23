@@ -120,6 +120,7 @@ echo "--- Step 4: frontend ---"
 if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
     BUILD_DIR="$ROOT_DIR/build/wo-switch"
     APP_VERSION=1.0.3
+    APP_NAME="WoPlay Mupen64Plus"
 else
     rm -rf "$BUILD_DIR"
 fi
@@ -193,6 +194,12 @@ done
 # Step 5: link
 #------------------------------------------------------------------------------
 if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    # Rebuild frontend objects if the compilation flags or version changed.
+    if ! cmp -s "$BUILD_DIR/objects.mk" "$BUILD_DIR/previous.mk"; then
+        touch "$BUILD_DIR/flags"
+        cp "$BUILD_DIR/objects.mk" "$BUILD_DIR/previous.mk"
+    fi
+    printf '%s: %s\n' "${OBJS[*]}" "$BUILD_DIR/flags" >> "$BUILD_DIR/objects.mk"
     make -s -j"$JOBS" -f "$BUILD_DIR/objects.mk" "${OBJS[@]}"
 fi
 echo "--- Step 5: link ---"
@@ -232,7 +239,7 @@ fi
 echo "--- Step 6: NRO ---"
 NRO="$BUILD_DIR/tico-mupen64plus.nro"
 NACP="$BUILD_DIR/tico-mupen64plus.nacp"
-"$DEVKITPRO/tools/bin/nacptool" --create "tico-mupen64plus" "Mupen64Plus Team/ticoverse.com" "$APP_VERSION" "$NACP"
+"$DEVKITPRO/tools/bin/nacptool" --create "${APP_NAME:-tico-mupen64plus}" "Mupen64Plus Team/ticoverse.com" "$APP_VERSION" "$NACP"
 
 # Without Vulkan, the settings leave out what only it runs: the renderer
 # choice, paraLLEl-RDP's tab and paraLLEl-RSP's audio option.

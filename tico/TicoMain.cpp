@@ -438,8 +438,13 @@ static bool InitImGui()
 
     ImFontConfig fontCfg;
     fontCfg.SizePixels = TicoConfig::FONT_SIZE;
-    if (io.Fonts->AddFontFromFileTTF(TicoConfig::FONT_PATH, TicoConfig::FONT_SIZE))
-        LOG_INFO("HOME", "Loaded ImGui font from %s", TicoConfig::FONT_PATH);
+#ifdef WOPLAY_TICO
+    const auto font = std::string(wo_module_dir()) + "/ui/assets/fonts/font.ttf";
+#else
+    const std::string font = TicoConfig::FONT_PATH;
+#endif
+    if (io.Fonts->AddFontFromFileTTF(font.c_str(), TicoConfig::FONT_SIZE))
+        LOG_INFO("HOME", "Loaded ImGui font from %s", font.c_str());
     else if (!io.Fonts->AddFontDefault(&fontCfg))
     {
         LOG_ERROR("HOME", "Failed to load font from romfs and built-in ImGui fallback");
@@ -609,7 +614,27 @@ static bool ReadShownFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t
 }
 
 #ifdef WOPLAY_TICO
-std::string WoPlayStatePath(int slot) { return StatePath(slot); }
+std::string WoPlayStatePath(int slot)
+{
+    const auto path = StatePath(slot);
+    struct stat st;
+    if (stat(path.c_str(), &st)==0) return path;
+    const std::string oldDir = wo_state_search_dir();
+    if (oldDir.empty() || oldDir == wo_state_dir()) return {};
+    const std::string oldPath = oldDir + path.substr(path.find_last_of('/'));
+    return stat(oldPath.c_str(), &st)==0 ? oldPath : std::string();
+}
+
+bool woBindingActive = false;
+static std::vector<uint8_t> pausePixels;
+static uint32_t pauseWidth, pauseHeight;
+void WoPlayBackdrop(WoPauseFrame &frame)
+{
+    if (pausePixels.empty()) return;
+    frame.backdropRgb = reinterpret_cast<const uint32_t*>(pausePixels.data());
+    frame.backdropWidth = pauseWidth;
+    frame.backdropHeight = pauseHeight;
+}
 #endif
 
 // Saves the frame on screen beside a save state, shrunk to fit 256x192 (box
@@ -668,7 +693,12 @@ static bool LoadStateNow(int slot)
 {
     if (!g_core)
         return false;
+#ifdef WOPLAY_TICO
+    const std::string path = WoPlayStatePath(slot);
+    if (path.empty()) return false;
+#else
     const std::string path = StatePath(slot);
+#endif
     return WithEmulatorRunning([&] { return g_core->LoadState(path); });
 }
 
@@ -727,7 +757,11 @@ static void OfferResume()
 #ifdef TICO_HAVE_VULKAN
 
 static const char *kBuiltinShaderDir = "romfs:/shaders/";
+#ifdef WOPLAY_TICO
+static const char *kUserShaderDir = "sdmc:/WoPlay/shaders/";
+#else
 static const char *kUserShaderDir = "sdmc:/tico/shaders/";
+#endif
 
 // The built-ins, with the names the menu shows for them.
 static const std::pair<const char *, const char *> kBuiltinShaders[] = {
@@ -744,13 +778,21 @@ static bool EndsWith(const std::string &s, const char *suffix)
 
 static std::string ShaderPreset()
 {
+#ifdef WOPLAY_TICO
+    return wo_option("shader_preset", "");
+#else
     return OverlayConfig::GetConfigValue("shader_preset", "");
+#endif
 }
 
 static void SetShaderPreset(const std::string &path)
 {
+#ifdef WOPLAY_TICO
+    wo_save_option("shader_preset", path.c_str(), 0);
+#else
     OverlayConfig::SetConfigValue("shader_preset", path);
     OverlayConfig::SaveConfig();
+#endif
 }
 
 static std::string ShaderPresetLabel()
@@ -835,15 +877,23 @@ static std::vector<OverlayUI::ShaderBrowseEntry> BrowseShaders(std::string dir)
 // Parameter overrides per preset, in mupen64plus.jsonc's shader_parameters.
 static nlohmann::json ShaderParameterOverrides()
 {
+#ifdef WOPLAY_TICO
+    const std::string text = wo_option("shader_parameters", "{}");
+#else
     const std::string text = OverlayConfig::GetConfigJson("shader_parameters");
+#endif
     nlohmann::json j = text.empty() ? nlohmann::json::object() : nlohmann::json::parse(text, nullptr, false);
     return j.is_object() ? j : nlohmann::json::object();
 }
 
 static void SaveShaderParameterOverrides(const nlohmann::json &j)
 {
+#ifdef WOPLAY_TICO
+    wo_save_option("shader_parameters", j.dump().c_str(), 0);
+#else
     OverlayConfig::SetConfigJson("shader_parameters", j.dump());
     OverlayConfig::SaveConfig();
+#endif
 }
 
 // A preset just loaded: start from its defaults, then the saved overrides.
@@ -988,6 +1038,10 @@ static void OpenMenu()
         OverlayUI::ShowToast(TrFormat("emulator_hardcore_pause_wait", waitSeconds));
         return;
     }
+#ifdef WOPLAY_TICO
+    woBindingActive = false;
+    if (!ReadShownFrame(pausePixels, pauseWidth, pauseHeight)) pausePixels.clear();
+#endif
     g_menuOpen = true;
     g_navHeldPrev = 0;
     g_navRepeatFrames = 0;
@@ -1004,6 +1058,10 @@ static void CloseMenu()
     g_menuOpen = false;
     g_waitForRelease = true;
     ImGuiOverlay::SetVisible(false);
+#ifdef WOPLAY_TICO
+    std::vector<uint8_t>().swap(pausePixels);
+    woBindingActive = false;
+#endif
     g_audio.SetPaused(false);
 }
 
@@ -1287,6 +1345,37 @@ static const ButtonMapping kButtonMappings[] = {
     {"map_right", "Right", TICO_N64_DPAD_RIGHT},
 };
 
+#ifdef WOPLAY_TICO
+// Resolve bindings only when the scoped configuration changes.
+struct WoBindings {
+    unsigned revision = ~0u;
+    uint32_t menu, save, load, screenshot, fast;
+    uint32_t players[4][std::size(kButtonMappings)];
+};
+
+static const WoBindings &Bindings()
+{
+    static WoBindings keys;
+    const auto revision = wo_options_revision();
+    if (revision == keys.revision) return keys;
+    keys.revision = revision;
+    keys.menu = SwitchBitFor(wo_option("menu_hotkey", "ZL+ZR"));
+    if (!keys.menu) keys.menu = SwitchBitFor("ZL+ZR");
+    keys.save = SwitchBitFor(wo_option("quick_save_hotkey", "StickR+A"));
+    keys.load = SwitchBitFor(wo_option("quick_load_hotkey", "StickR+B"));
+    keys.screenshot = SwitchBitFor(wo_option("screenshot_hotkey", "StickR+X"));
+    keys.fast = SwitchBitFor(wo_option("fast_forward_hotkey", "None"));
+    for (unsigned p=0; p<4; ++p) {
+        const std::string prefix = p ? "p" + std::to_string(p + 1) + "_" : "";
+        for (size_t i=0; i<std::size(kButtonMappings); ++i) {
+            const auto &map = kButtonMappings[i];
+            keys.players[p][i] = SwitchBitFor(wo_option((prefix + map.key).c_str(), map.fallback));
+        }
+    }
+    return keys;
+}
+#endif
+
 // The left stick as the N64's: the deadzone cut away (so slow movements
 // still register), scaled by the sensitivity, in the N64's -80..80.
 static void StickToN64(int16_t x, int16_t y, int8_t &outX, int8_t &outY)
@@ -1313,7 +1402,11 @@ static void StickToN64(int16_t x, int16_t y, int8_t &outX, int8_t &outY)
 // Switch button (0 when there is none), which then stays out of the game.
 static uint32_t UpdateFastForward(SDL_GameController *pad)
 {
+#ifdef WOPLAY_TICO
+    const uint32_t button = Bindings().fast;
+#else
     const uint32_t button = SwitchBitFor(OverlayConfig::GetConfigValue("fast_forward_hotkey", "None"));
+#endif
     const bool down = pad && Pressed(SwitchButtonsHeld(pad), button);
     bool active;
     if (OverlayConfig::GetConfigValue("fast_forward_mode", "hold") == "toggle")
@@ -1380,11 +1473,11 @@ static void FeedPads(SDL_GameController *const *controllers, int count)
             held &= ~ffButton;
 
         uint32_t buttons = 0;
-        for (const ButtonMapping &mapping : kButtonMappings)
+        for (size_t i = 0; i < std::size(kButtonMappings); ++i)
         {
+            const auto &mapping = kButtonMappings[i];
 #ifdef WOPLAY_TICO
-            const std::string key = p ? "p" + std::to_string(p + 1) + "_" + mapping.key : mapping.key;
-            const uint32_t bit = SwitchBitFor(wo_option(key.c_str(), mapping.fallback));
+            const uint32_t bit = Bindings().players[p][i];
 #else
             const uint32_t bit = SwitchBitFor(OverlayConfig::GetConfigValue(mapping.key, mapping.fallback));
 #endif
@@ -1750,11 +1843,42 @@ static ImVec4 ComputeGameRect(ImVec2 displaySize)
 }
 
 // The frame through the shader chain (Vulkan) or as GLideN64 drew it (GL).
+#ifdef WOPLAY_TICO
+static ImTextureID overlayTexture = ImTextureID_Invalid;
+static std::string overlayPath;
+static bool overlayAbove;
+static void UpdateOverlay()
+{
+    static unsigned revision = ~0u;
+    if (revision == wo_options_revision()) return;
+    revision = wo_options_revision();
+    overlayAbove = strcmp(wo_option("overlayLayer", "above"), "above") == 0;
+    const std::string path = strcmp(wo_option("overlayEnabled","false"),"true")==0
+        ? wo_option("overlayPath", "") : "";
+    if (path == overlayPath) return;
+    if (overlayTexture != ImTextureID_Invalid)
+        TicoRenderer::DestroyTexture(overlayTexture);
+    overlayTexture = ImTextureID_Invalid;
+    overlayPath = path;
+    if (path.empty()) return;
+    int w=0, h=0;
+    if (auto *pixels = wo_load_overlay_rgba(path.c_str(), &w, &h)) {
+        overlayTexture = TicoRenderer::CreateTextureRGBA(pixels, w, h);
+        free(pixels);
+    }
+}
+#endif
+
 static void DrawGame(GameCommandBuffer cmd, ImDrawList *dl, ImVec2 displaySize, const PostedFrame *frame)
 {
     dl->AddRectFilled(ImVec2(0, 0), displaySize, IM_COL32(0, 0, 0, 255));
     if (!g_core || !frame)
         return; // the library: no game, and no stale frame behind it
+#ifdef WOPLAY_TICO
+    UpdateOverlay();
+    if (!overlayAbove && overlayTexture != ImTextureID_Invalid)
+        dl->AddImage(overlayTexture, {0,0}, displaySize);
+#endif
     const ImVec4 rect = ComputeGameRect(displaySize);
     if (rect.z < 1.0f || rect.w < 1.0f)
         return;
@@ -1830,6 +1954,10 @@ static void Present(const PostedFrame *frame, bool newFrame)
 
     ImGui::NewFrame();
     DrawGame(cmd, ImGui::GetBackgroundDrawList(), displaySize, frame);
+#ifdef WOPLAY_TICO
+    if (overlayAbove && overlayTexture != ImTextureID_Invalid)
+        ImGui::GetBackgroundDrawList()->AddImage(overlayTexture, {0,0}, displaySize);
+#endif
     UpdateHud(io.DeltaTime);
     ImGuiOverlay::Draw(g_core.get(), displaySize.x, displaySize.y, io.DeltaTime);
     DrawOSD();
@@ -1882,12 +2010,12 @@ static void HandleInput()
             ReleaseAllPads();
             return;
         }
-        const bool toggle = Pressed(held, SwitchBitFor(wo_option("menu_hotkey", "ZL+ZR"))) ||
-            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
+        const bool toggle = !woBindingActive && (Pressed(held, Bindings().menu) ||
+            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE));
         if (!toggle && !g_menuOpen && g_core && held) {
-            const bool save = Pressed(held, SwitchBitFor(wo_option("quick_save_hotkey", "StickR+A")));
-            const bool load = Pressed(held, SwitchBitFor(wo_option("quick_load_hotkey", "StickR+B")));
-            const bool shot = Pressed(held, SwitchBitFor(wo_option("screenshot_hotkey", "StickR+X")));
+            const bool save = Pressed(held, Bindings().save);
+            const bool load = Pressed(held, Bindings().load);
+            const bool shot = Pressed(held, Bindings().screenshot);
             if (save || load || shot) {
                 ReleaseAllPads();
                 g_waitForRelease = true;
@@ -2181,6 +2309,8 @@ extern "C" void parallel_rsp_release_jit(void);
     LOG_INFO("HOME", "cleanup: renderer");
 #ifdef WOPLAY_TICO
     wo_glass_shutdown();
+    if (overlayTexture != ImTextureID_Invalid)
+        TicoRenderer::DestroyTexture(overlayTexture);
 #endif
     ShutdownRenderer();
     if (ImGui::GetCurrentContext())
@@ -2259,7 +2389,7 @@ int main(int argc, char *argv[])
     // the renderer is picked in tico's settings and holds for this run
     OverlayConfig::ReloadConfig();
 #ifdef WOPLAY_TICO
-    TicoRenderer::Select(TicoRenderer::FromSetting(wo_option("tico_renderer", "vk")));
+    TicoRenderer::Select(TicoRenderer::FromSetting(wo_option("tico_renderer", "gl")));
 #else
     TicoRenderer::Select(TicoRenderer::FromSetting(OverlayConfig::GetConfigValue("tico_renderer", "vk")));
 #endif
@@ -2518,6 +2648,7 @@ int main(int argc, char *argv[])
         ChainloadTico();
     StopProfiler();
     LOG_INFO("HOME", "cleanup: auto save");
+    if (g_menuOpen) CloseMenu();
     AutoSaveState();
     // let the emulator finish its frame and stop
     LOG_INFO("HOME", "cleanup: stopping the emulator");

@@ -12,8 +12,10 @@ mapping = controls.pop()
 mapping["title"] = "P1"
 for option in mapping["options"]:
     option["type"] = "binding"
+    option["binding_target"] = option["key"]
     option.pop("choices", None)
     option.pop("choice_set", None)
+    option.pop("choices_ref", None)
 for player in range(1, 5):
     section = deepcopy(mapping)
     section["title"] = f"P{player}"
@@ -39,5 +41,39 @@ controls.insert(0, {"title": "功能按键", "options": [
 ]})
 tabs[0]["sections"].append({"title": "即时存档", "options": [
     dict(key="auto_save_on_exit", label="退出时自动保存", type="bool", default="disabled", bool_true_value="enabled", bool_false_value="disabled")
+]})
+for tab in tabs:
+    name = tab["name"].rsplit("_", 1)[-1]
+    if name in ("video", "parallel"):
+        tab["displayTab"] = "GLideN64" if name == "video" else "paraLLEl-RDP"
+    for section in tab["sections"]:
+        for option in section["options"]:
+            for choice in option.get("choices", []):
+                if "label" in choice:
+                    choice["label"] = {
+                        "Integer":"整数缩放", "Display":"比例缩放", "Stretch":"拉伸", "Original":"原始",
+                        "Auto":"自动", "Hold":"按住", "Toggle":"切换", "Unlimited":"不限速",
+                        "Fullspeed":"全速", "Memory":"记忆卡", "Rumble":"振动包", "None":"无",
+                    }.get(choice["label"], choice["label"])
+overlay = {"title":"遮罩", "options":[
+    dict(key="overlayEnabled", label="启用遮罩", type="bool", default=False,
+         bool_true_value=True, bool_false_value=False, overlay_control=True),
+    dict(key="overlayPath", label="遮罩路径", type="string", default="", overlay_control=True),
+    dict(key="overlayLayer", label="遮罩层级", type="enum", default="above", overlay_control=True,
+         choices=[dict(value="above",label="游戏上层"), dict(value="below",label="游戏下层")]),
+]}
+tabs.append({"name":"遮罩", "pausePage":"display", "displayTab":"遮罩", "sections":[overlay]})
+# The N64 core ships both renderers. New profiles default to GLideN64.
+for tab in tabs:
+    for section in tab["sections"]:
+        for option in section["options"]:
+            if option["key"] == "tico_renderer":
+                option["default"] = "gl"
+            for item in option.get("choices", []):
+                item["label"] = {"True":"开启","False":"关闭","disable":"关闭","standard":"标准",
+                                 "3point":"三点过滤"}.get(item["label"],item["label"])
+tabs[1]["sections"].append({"title":"着色器", "options":[
+    dict(key="shader_preset",label="着色器预设",type="string",default="",editor_only=True),
+    dict(key="shader_parameters",label="着色器参数",type="string",default="{}",editor_only=True),
 ]})
 path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
