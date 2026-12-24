@@ -45,8 +45,16 @@ APP_VERSION="3.0.2"
 # Vulkan when the Mesa has NVK's loaderless libvulkan.a.
 NVK_SRC="$MESA_SDK/lib/libvulkan.a"
 if [ -f "$NVK_SRC" ]; then VULKAN=1; else VULKAN=0; fi
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ] && [ "$VULKAN" = 0 ]; then
+    echo "WoPlay requires Mesa NVK: $NVK_SRC" >&2
+    exit 1
+fi
 
-echo "=== Building tico-mupen64plus $APP_VERSION ($([ $VULKAN -eq 1 ] && echo "Vulkan + OpenGL" || echo "OpenGL only")) ==="
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    echo "=== Building WoPlay Mupen64Plus (Vulkan) ==="
+else
+    echo "=== Building tico-mupen64plus $APP_VERSION ($([ $VULKAN -eq 1 ] && echo "Vulkan + OpenGL" || echo "OpenGL only")) ==="
+fi
 
 #------------------------------------------------------------------------------
 # Step 1: mupen64plus, its plugins and tico/m64p
@@ -58,8 +66,12 @@ if [ "$(cat .tico_vulkan 2>/dev/null)" != "$VULKAN" ]; then
     make clean VULKAN=1 > /dev/null
     echo "$VULKAN" > .tico_vulkan
 fi
-make -j"$JOBS" VULKAN=$VULKAN
 CORE_LIB="$ROOT_DIR/libmupen64plus_tico.a"
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    mkdir -p "$ROOT_DIR/build/wo-switch"
+    CORE_LIB="$ROOT_DIR/build/wo-switch/libmupen64plus_vk.a"
+fi
+make -j"$JOBS" VULKAN=$VULKAN
 
 #------------------------------------------------------------------------------
 # Step 2: glslang (compiles slang shaders to SPIR-V at runtime)
@@ -152,13 +164,17 @@ if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_
 CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fvisibility-inlines-hidden -fno-rtti -fno-exceptions"
 
 TICO_SOURCES=(
-    TicoMain.cpp TicoCore.cpp TicoRenderer.cpp TicoGL.cpp UsbStorage.cpp TicoStubs.cpp
+    TicoMain.cpp TicoCore.cpp TicoRenderer.cpp UsbStorage.cpp TicoStubs.cpp
     overlay/imgui_overlay.cpp overlay/overlay_ui.cpp overlay/ra_alerts.cpp
     overlay/tico_config.cpp overlay/translation_manager.cpp
     deps/imgui/imgui.cpp deps/imgui/imgui_draw.cpp deps/imgui/imgui_tables.cpp
     deps/imgui/imgui_widgets.cpp deps/imgui/imgui_demo.cpp
 )
-TICO_C_SOURCES=(glad.c)
+TICO_C_SOURCES=()
+if [ -z "${WOPLAY_NATIVE_BUILD:-}" ]; then
+    TICO_SOURCES+=(TicoGL.cpp)
+    TICO_C_SOURCES+=(glad.c)
+fi
 if [ $VULKAN -eq 1 ]; then
     TICO_SOURCES+=(TicoVulkan.cpp TicoShaderChain.cpp TicoSlang.cpp deps/imgui/backends/imgui_impl_vulkan.cpp)
     TICO_C_SOURCES+=(deps/SPIRV-Reflect/spirv_reflect.c)
@@ -179,9 +195,10 @@ compile() { # compiler flags source object
 for src in "${TICO_SOURCES[@]}"; do
     compile "$CXX" "$CXXFLAGS" "$TICO_DIR/$src" "$BUILD_DIR/$(echo "${src%.cpp}" | tr / _).o"
 done
-# ImGui's GL backend loads GL through glad, like TicoGL
+if [ -z "${WOPLAY_NATIVE_BUILD:-}" ]; then
 compile "$CXX" "$CXXFLAGS -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM -include $TICO_DIR/glad.h" \
     "$TICO_DIR/deps/imgui/backends/imgui_impl_opengl3.cpp" "$BUILD_DIR/imgui_impl_opengl3.o"
+fi
 for src in "${TICO_C_SOURCES[@]}"; do
     compile "$CC" "$COMMON_FLAGS -std=gnu11" "$TICO_DIR/$src" "$BUILD_DIR/$(basename "${src%.c}").o"
 done

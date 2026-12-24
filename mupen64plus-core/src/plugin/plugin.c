@@ -93,7 +93,9 @@ void ResizeVideoOutput(int width, int height){
         X##FBGetFrameBufferInfo \
     }
 
+#ifndef WOPLAY_TICO
 DEFINE_GFX(gln64);
+#endif
 #if defined(HAVE_THR_AL)
 DEFINE_GFX(angrylion);
 #endif
@@ -441,9 +443,11 @@ void plugin_connect_all()
           gfx = gfx_parallel;
 #endif
           break;
+#ifndef WOPLAY_TICO
        case RDP_PLUGIN_GLIDEN64:
           gfx = gfx_gln64;
           break;
+#endif
       case RDP_PLUGIN_NONE:
       default:
          break;

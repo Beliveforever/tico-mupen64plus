@@ -123,7 +123,14 @@ void tico_m64p_input_set_paks(const int paks[4]);
 
 static tico_m64p_callbacks s_cb;
 static char s_system_dir[1024] = "./";
+#ifdef WOPLAY_TICO
+#if !defined(HAVE_PARALLEL_RDP) || !defined(HAVE_PARALLEL_RSP)
+#error WoPlay requires paraLLEl-RDP and paraLLEl-RSP
+#endif
+static const enum tico_m64p_renderer s_renderer = TICO_M64P_RENDERER_PARALLEL;
+#else
 static enum tico_m64p_renderer s_renderer = TICO_M64P_RENDERER_PARALLEL;
+#endif
 static bool s_core_started = false;
 static bool s_rom_open = false;
 static bool s_plugins_connected = false;
@@ -546,7 +553,9 @@ void tico_m64p_shutdown(void)
 
 void tico_m64p_set_renderer(enum tico_m64p_renderer renderer)
 {
+#ifndef WOPLAY_TICO
    s_renderer = renderer;
+#endif
 }
 
 enum tico_m64p_renderer tico_m64p_renderer(void)

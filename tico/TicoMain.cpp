@@ -234,11 +234,15 @@ template <typename Fn>
 static auto WithEmulatorRunning(Fn fn) -> decltype(fn())
 {
     // the emulator may need GL to get there, and the menu holds it
+#ifndef WOPLAY_TICO
     const int glDepth = TicoGL::Suspend();
+#endif
     SetDrain(true);
     auto result = fn();
     SetDrain(false);
+#ifndef WOPLAY_TICO
     TicoGL::Resume(glDepth);
+#endif
     g_refreshShownFrame = true;
     return result;
 }
@@ -619,6 +623,7 @@ std::string WoPlayStatePath(int slot)
     const auto path = StatePath(slot);
     struct stat st;
     if (stat(path.c_str(), &st)==0) return path;
+    if (stat((path + ".previous").c_str(), &st)==0) return path + ".previous";
     const std::string oldDir = wo_state_search_dir();
     if (oldDir.empty() || oldDir == wo_state_dir()) return {};
     const std::string oldPath = oldDir + path.substr(path.find_last_of('/'));
@@ -699,7 +704,9 @@ static bool LoadStateNow(int slot)
 #else
     const std::string path = StatePath(slot);
 #endif
-    return WithEmulatorRunning([&] { return g_core->LoadState(path); });
+    const bool loaded = WithEmulatorRunning([&] { return g_core->LoadState(path); });
+    LOG_INFO("HOME", "state: slot %d %s", slot, loaded ? "loaded" : "load failed");
+    return loaded;
 }
 
 // The state the game is left in, saved to the auto slot (listed first in Load
@@ -2386,11 +2393,8 @@ int main(int argc, char *argv[])
     // USB drives mount in the background while the rest starts
     UsbStorage::Init();
 
-    // the renderer is picked in tico's settings and holds for this run
     OverlayConfig::ReloadConfig();
-#ifdef WOPLAY_TICO
-    TicoRenderer::Select(TicoRenderer::FromSetting(wo_option("tico_renderer", "gl")));
-#else
+#ifndef WOPLAY_TICO
     TicoRenderer::Select(TicoRenderer::FromSetting(OverlayConfig::GetConfigValue("tico_renderer", "vk")));
 #endif
 

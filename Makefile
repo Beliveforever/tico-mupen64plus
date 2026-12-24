@@ -331,7 +331,18 @@ SOURCES_C := $(CORE_SOURCES_C) $(TICO_M64P_SOURCES_C) $(CORE_DIR)/subprojects/md
 SOURCES_CXX := $(GLIDEN64_SOURCES_CXX) $(PARALLEL_RDP_SOURCES_CXX) $(PARALLEL_RSP_SOURCES_CXX)
 SOURCES_ASM := $(DYNAREC_SOURCES_ASM)
 
-OBJECTS := $(SOURCES_CXX:.cpp=.o) $(SOURCES_C:.c=.o) $(SOURCES_ASM:.S=.o)
+ifneq ($(WOPLAY_NATIVE_BUILD),)
+TARGET := build/wo-switch/libmupen64plus_vk.a
+SOURCES_CXX := $(filter-out $(GLIDEN64_SOURCES_CXX),$(SOURCES_CXX))
+SOURCES_C := $(filter-out $(GLIDEN64_SOURCES_C) $(CORE_DIR)/src/plugin/plugin.c $(TICO_M64P_DIR)/tico_m64p.c,$(SOURCES_C))
+# Keep the two Vulkan-only objects separate from the standalone build.
+WO_PLUGINS := build/wo-switch/plugin.o build/wo-switch/tico_m64p.o
+build/wo-switch/plugin.o: $(CORE_DIR)/src/plugin/plugin.c
+build/wo-switch/tico_m64p.o: $(TICO_M64P_DIR)/tico_m64p.c
+$(WO_PLUGINS):
+	$(CC) $(CFLAGS) -DWOPLAY_TICO -c $< -o $@
+endif
+OBJECTS := $(SOURCES_CXX:.cpp=.o) $(SOURCES_C:.c=.o) $(SOURCES_ASM:.S=.o) $(WO_PLUGINS)
 
 #------------------------------------------------------------------------------
 # Flags

@@ -22,6 +22,11 @@ enum class Backend
     Zink,   // GLideN64 on Zink
 };
 
+#ifdef WOPLAY_TICO
+constexpr Backend Current() { return Backend::Vulkan; }
+constexpr bool IsVulkan() { return true; }
+constexpr const char* Name() { return "Vulkan (NVK)"; }
+#else
 /// The renderer the config names ("vk", "gl", "zink"); Vulkan otherwise.
 Backend FromSetting(const std::string &value);
 const char *SettingValue(Backend backend);
@@ -30,6 +35,7 @@ void Select(Backend backend);
 Backend Current();
 bool IsVulkan();
 const char *Name();
+#endif
 
 /// RGBA8 texture for the overlay (icons, badges, avatar, state pictures).
 /// ImTextureID_Invalid on failure. Main thread only.

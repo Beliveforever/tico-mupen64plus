@@ -9,6 +9,7 @@
 
 namespace TicoRenderer
 {
+#ifndef WOPLAY_TICO
 namespace
 {
 #ifdef TICO_HAVE_VULKAN
@@ -56,6 +57,8 @@ const char *Name()
     default: return "Vulkan (NVK)";
     }
 }
+
+#endif
 
 ImTextureID CreateTextureRGBA(const unsigned char *rgba, int width, int height)
 {

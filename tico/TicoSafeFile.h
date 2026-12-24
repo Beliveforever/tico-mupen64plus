@@ -78,9 +78,9 @@ inline void Rotate(const std::string &path, int keep)
 }
 
 /// Writes @p data to @p path safely, keeping @p keep earlier versions.
-inline bool Write(const std::string &path, const void *data, size_t size, int keep)
+inline bool Write(const std::string &path, const void *data, size_t size, int keep, bool state = false)
 {
-    if (Exists(path) && SameContents(path, data, size))
+    if (!state && Exists(path) && SameContents(path, data, size))
         return true;
     const std::string tmp = path + ".tmp";
     FILE *fp = fopen(tmp.c_str(), "wb");
@@ -94,6 +94,25 @@ inline bool Write(const std::string &path, const void *data, size_t size, int ke
     {
         remove(tmp.c_str()); // the old file is untouched
         return false;
+    }
+    if (state && Exists(path))
+    {
+        // A cross-directory rename can be a copy+delete on emulated SD.
+        // Keep one previous state beside the slot, never deleting the active file.
+        const auto previous = path + ".previous";
+        remove(previous.c_str());
+        if (rename(path.c_str(), previous.c_str()) != 0)
+        {
+            remove(tmp.c_str());
+            return false;
+        }
+        if (rename(tmp.c_str(), path.c_str()) != 0)
+        {
+            rename(previous.c_str(), path.c_str());
+            remove(tmp.c_str());
+            return false;
+        }
+        return true;
     }
     if (Exists(path))
         Rotate(path, keep);

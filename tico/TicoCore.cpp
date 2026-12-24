@@ -1201,8 +1201,8 @@ bool TicoCore::SaveState(const std::string &path)
     }
 
     tico_debug_log("SaveState: the core took the state, writing %s", path.c_str());
-    // the slot's previous state stays in backups/ (one level)
-    const bool written = TicoSafeFile::Write(path, data.data(), data.size(), kStateBackups);
+    // Keep a single adjacent backup, without moving across SD directories.
+    const bool written = TicoSafeFile::Write(path, data.data(), data.size(), kStateBackups, true);
     if (!written)
     {
         tico_debug_log("ERROR: Failed to write save state: %s", path.c_str());

@@ -7,6 +7,10 @@ from pathlib import Path
 path = Path(sys.argv[1])
 settings = json.loads(path.read_text(encoding="utf-8"))
 tabs = settings["tabs"]
+tabs[:] = [tab for tab in tabs if not tab["name"].endswith("_video")]
+for section in tabs[0]["sections"]:
+    section["options"] = [o for o in section["options"] if o["key"] != "tico_renderer"]
+tabs[0]["sections"] = [s for s in tabs[0]["sections"] if s["options"]]
 controls = tabs[-1]["sections"]
 mapping = controls.pop()
 mapping["title"] = "P1"
@@ -44,8 +48,8 @@ tabs[0]["sections"].append({"title": "即时存档", "options": [
 ]})
 for tab in tabs:
     name = tab["name"].rsplit("_", 1)[-1]
-    if name in ("video", "parallel"):
-        tab["displayTab"] = "GLideN64" if name == "video" else "paraLLEl-RDP"
+    if name == "parallel":
+        tab["displayTab"] = "paraLLEl-RDP"
     for section in tab["sections"]:
         for option in section["options"]:
             for choice in option.get("choices", []):
@@ -63,12 +67,10 @@ overlay = {"title":"遮罩", "options":[
          choices=[dict(value="above",label="游戏上层"), dict(value="below",label="游戏下层")]),
 ]}
 tabs.append({"name":"遮罩", "pausePage":"display", "displayTab":"遮罩", "sections":[overlay]})
-# The N64 core ships both renderers. New profiles default to GLideN64.
+
 for tab in tabs:
     for section in tab["sections"]:
         for option in section["options"]:
-            if option["key"] == "tico_renderer":
-                option["default"] = "gl"
             for item in option.get("choices", []):
                 item["label"] = {"True":"开启","False":"关闭","disable":"关闭","standard":"标准",
                                  "3point":"三点过滤"}.get(item["label"],item["label"])

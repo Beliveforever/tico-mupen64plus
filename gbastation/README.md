@@ -10,8 +10,8 @@ python3 woplay-sdk/tools/cores/native/package.py . switch build/wo-switch/tico-m
 
 Install the whole module in WoPlay/modules. The NRO needs the launcher session, settings and UI assets. Keep the NRO name in module.json. The active session supplies all profile, save, screenshot, cheat and return paths.
 
-New profiles default to GLideN64 on OpenGL. Vulkan runs paraLLEl-RDP and exposes the upstream Slang shader browser. Renderer changes require restarting the game. The two renderers have separate settings pages.
+WoPlay uses paraLLEl-RDP on Vulkan (NVK) exclusively. The settings schema omits the renderer picker and GLideN64 options. Old renderer preferences are ignored.
 
-Use ZL + ZR to open the menu. The first five slots are manual. Automatic saving on exit is optional and uses only slot six. Existing game files keep their names. Legacy .srm data supplies missing save components. Existing .state0 through .state5 files in the session search directory remain readable until a new save occupies that slot.
+Use ZL + ZR to open the menu. The first five slots are manual. Automatic saving on exit is optional and uses only slot six. Existing game files keep their names. The previous state stays beside the slot as .previous so that replacement uses same-directory renames. Legacy .srm data supplies missing save components. Existing .state0 through .state5 files in the session search directory remain readable until a new save occupies that slot.
 
 For a Switch regression run, verify all four pads and controller paks, shader selection on Vulkan, slot previews across consecutive launches and both return targets (WoPlay and HOME). Eden does not reproduce the HBL handoff.
