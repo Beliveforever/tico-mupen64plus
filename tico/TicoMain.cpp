@@ -1056,6 +1056,7 @@ static void OpenMenu()
     StopFastForward();
     g_audio.SetPaused(true);
     ImGuiOverlay::SetVisible(true);
+    LOG_DEBUG("HOME", "menu opened, audio callbacks=%llu", (unsigned long long)g_audio.GetConsumerCalls());
 }
 
 static void CloseMenu()
@@ -1070,6 +1071,7 @@ static void CloseMenu()
     woBindingActive = false;
 #endif
     g_audio.SetPaused(false);
+    LOG_DEBUG("HOME", "menu closed, audio callbacks=%llu", (unsigned long long)g_audio.GetConsumerCalls());
 }
 
 // The first finger on the touchscreen, for the menu (no controller needed).
@@ -1171,6 +1173,7 @@ static void RunMenuAction()
         g_controllersDirty = true; // the players may be in another order now
         return;
     case Action::Reset:
+        LOG_INFO("HOME", "Reset requested");
         if (g_core)
             g_core->Reset();
         CloseMenu();
@@ -2308,8 +2311,10 @@ extern "C" void parallel_rsp_release_jit(void);
 // the USB drives') faults in code that is no longer there.
 [[noreturn]] static void ShutdownAndLeave()
 {
-    LOG_INFO("HOME", "cleanup: audio");
+    LOG_INFO("HOME", "cleanup: audio, callbacks=%llu, stalls=%llu",
+             (unsigned long long)g_audio.GetConsumerCalls(), (unsigned long long)g_audio.GetStallCount());
     g_audio.Shutdown();
+    LOG_DEBUG("HOME", "cleanup: mixer detached");
     Mix_CloseAudio();
 
     CloseControllers();
@@ -2654,9 +2659,17 @@ int main(int argc, char *argv[])
     LOG_INFO("HOME", "cleanup: auto save");
     if (g_menuOpen) CloseMenu();
     AutoSaveState();
-    // let the emulator finish its frame and stop
+    // The last present may still sample a paraLLEl image. Finish the host's
+    // submissions before releasing the emulator thread and its image pool.
+    g_audio.SetPaused(true);
+#ifdef WOPLAY_TICO
+    TicoVulkan::WaitIdle();
+#endif
     LOG_INFO("HOME", "cleanup: stopping the emulator");
     ShutdownHandoff();
+    // Keep g_core valid for frame callbacks until the emulation thread joins.
+    if (g_core)
+        g_core->UnloadGame();
     g_core.reset();
     LOG_INFO("HOME", "cleanup: emulator stopped");
 
@@ -2667,6 +2680,7 @@ int main(int argc, char *argv[])
     OverlayUI::SetShaderCallbacks({});
     OverlayUI::SetLibraryCallbacks({});
     OverlayUI::SetLibraryFolderCallbacks({});
+    LOG_DEBUG("HOME", "cleanup: overlay");
     ImGuiOverlay::Shutdown();
     ShutdownAndLeave();
 }

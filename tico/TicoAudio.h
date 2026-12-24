@@ -7,11 +7,13 @@
 #include <SDL.h>
 #include <SDL_mixer.h>
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #ifdef __SWITCH__
 #include <switch.h>
+#ifndef WOPLAY_TICO
 extern "C" {
 enum rsp_plugin_type
 {
@@ -24,6 +26,7 @@ enum rsp_plugin_type
 
 extern enum rsp_plugin_type current_rsp_type;
 }
+#endif
 #endif
 #include "TicoConfig.h"
 #include "TicoLogger.h"
@@ -103,8 +106,8 @@ public:
 
     void Clear()
     {
-        m_head.store(0, std::memory_order_release);
-        m_tail.store(0, std::memory_order_release);
+        // Only the consumer cursor belongs to us. The producer may still be running.
+        m_head.store(m_tail.load(std::memory_order_acquire), std::memory_order_release);
     }
 
 private:
@@ -321,10 +324,13 @@ public:
         SDL_AudioStream *next = coreSR != SAMPLE_RATE
             ? SDL_NewAudioStream(AUDIO_S16, CHANNELS, coreSR, AUDIO_S16, CHANNELS, SAMPLE_RATE)
             : nullptr;
-        SDL_LockAudio();
-        SDL_AudioStream *previous = m_resampler;
-        m_resampler = next;
-        SDL_UnlockAudio();
+        // Mix_OpenAudio may own a different device from SDL_LockAudio's legacy device.
+        SDL_AudioStream *previous;
+        {
+            std::lock_guard<std::mutex> lock(m_streamMutex);
+            previous = m_resampler;
+            m_resampler = next;
+        }
         if (previous)
             SDL_FreeAudioStream(previous);
         if (next)
@@ -336,7 +342,7 @@ public:
     {
         if (!m_initialized)
             return;
-        if (m_fastForward)
+        if (m_fastForward || m_paused)
             return; // fast-forwarded audio is dropped, not sped up
 
         if (TicoConfig::USE_SDLQUEUEAUDIO)
@@ -363,7 +369,7 @@ public:
     {
         if (!m_initialized || !data || frames == 0)
             return 0;
-        if (m_fastForward)
+        if (m_fastForward || m_paused)
             return frames;
 
         size_t samplesNeeded = frames * CHANNELS;
@@ -395,6 +401,7 @@ public:
         }
         else
         {
+            std::lock_guard<std::mutex> lock(m_streamMutex);
             m_buffer.Clear();
             if (m_resampler)
             {
@@ -405,7 +412,11 @@ public:
     }
 
     /// Pause/unpause
-    void SetPaused(bool paused) { m_paused = paused; }
+    void SetPaused(bool paused)
+    {
+        if (m_paused.exchange(paused) != paused && paused && m_initialized)
+            Flush();
+    }
     bool IsPaused() const { return m_paused; }
 
     /// Enable/disable fast forward
@@ -426,6 +437,16 @@ private:
         self->m_consumerCalls.fetch_add(1, std::memory_order_relaxed);
 
 #ifdef __SWITCH__
+#ifdef WOPLAY_TICO
+        // The emulator occupies core 1 from startup. Keep the mixer schedulable
+        // on the other application cores even before the RSP is selected.
+        static thread_local bool assigned = false;
+        if (!assigned)
+        {
+            svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, (1u << 0) | (1u << 2));
+            assigned = true;
+        }
+#else
         // Re-evaluate the pin on every callback instead of latching the first result:
         // callbacks start at Mix_OpenAudio, long before the core sets current_rsp_type,
         // so a pin-once lands on core 1 with rsp still NONE. On the parallel-RDP path
@@ -445,9 +466,12 @@ private:
             LOG_WARN("CORE", "AUDIO: callback thread pinned to core %d (rc=0x%x)", preferredCore, rc);
         }
 #endif
+#endif
 
         memset(stream, 0, len);
-
+        if (self->m_paused)
+            return;
+        std::lock_guard<std::mutex> lock(self->m_streamMutex);
         size_t bytesRead = 0;
         const size_t requestedSamples = static_cast<size_t>(len) / sizeof(int16_t);
 
@@ -467,7 +491,8 @@ private:
                 if (read == 0)
                     break;
 
-                SDL_AudioStreamPut(self->m_resampler, tempBuf, read * sizeof(int16_t));
+                if (SDL_AudioStreamPut(self->m_resampler, tempBuf, read * sizeof(int16_t)) < 0)
+                    break;
                 availableBytes = SDL_AudioStreamAvailable(self->m_resampler);
             }
 
@@ -485,20 +510,16 @@ private:
 
         if (bytesRead < static_cast<size_t>(len) && !self->m_paused)
         {
-            uint32_t underrunCount = self->m_underrunCount.fetch_add(1, std::memory_order_relaxed) + 1;
-            if ((underrunCount % 120) == 1)
-            {
-                LOG_WARN("AUDIO", "Audio underrun #%u (requested=%d bytes, provided=%zu bytes, buffered=%zu samples)",
-                         underrunCount, len, bytesRead, self->m_buffer.Available());
-            }
+            self->m_underrunCount.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
+    std::mutex m_streamMutex;
     TicoRingBuffer<int16_t> m_buffer;
     SDL_AudioStream *m_resampler;
     SDL_AudioDeviceID m_deviceId;
     bool m_initialized;
-    bool m_paused;
+    std::atomic<bool> m_paused;
     std::atomic<bool> m_fastForward{false};
     int m_coreSampleRate;
     std::atomic<uint32_t> m_underrunCount{0};
