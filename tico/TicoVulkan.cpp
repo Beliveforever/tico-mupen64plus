@@ -3,6 +3,9 @@
 
 #include "TicoVulkan.h"
 #include "TicoLogger.h"
+#ifdef WOPLAY_TICO
+#include "../woplay-sdk/tools/cores/native/vulkan_pause.h"
+#endif
 
 #include "m64p/tico_m64p.h"
 #include "../mupen64plus-video-paraLLEl/tico_vulkan.h"
@@ -63,6 +66,7 @@ uint32_t s_frameSlot = 0;
 uint64_t s_frameCounter = 0;
 uint32_t s_imageIndex = 0;
 bool s_frameActive = false;
+bool s_menuDrawn = false;
 bool s_swapchainDirty = false;
 bool s_vsync = true;
 bool s_ready = false;
@@ -644,16 +648,13 @@ VkCommandBuffer BeginFrame(uint32_t slot)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(f.cmd, &bi);
+    s_menuDrawn = false;
     s_frameActive = true;
     return f.cmd;
 }
 
-void EndFrame(ImDrawData *drawData)
+static void BeginSwapPass(VkCommandBuffer cmd)
 {
-    if (!s_frameActive)
-        return;
-    PerFrame &f = s_frames[s_frameSlot];
-
     VkClearValue clear = {};
     clear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     VkRenderPassBeginInfo rp = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -662,14 +663,56 @@ void EndFrame(ImDrawData *drawData)
     rp.renderArea.extent = s_swapExtent;
     rp.clearValueCount = 1;
     rp.pClearValues = &clear;
-    vkCmdBeginRenderPass(f.cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    if (drawData && s_imguiReady)
+    vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+}
+
+#ifdef WOPLAY_TICO
+bool DrawMenu(WoPauseFrame &frame)
+{
+    if (!s_frameActive)
+        return true; // swapchain recreation skipped this presentation
+    WoVulkanMenu menu{};
+    menu.instance = s_ctx.instance;
+    menu.physicalDevice = s_ctx.gpu;
+    menu.device = s_ctx.device;
+    menu.queue = s_ctx.queue;
+    menu.queueFamily = s_ctx.queueFamily;
+    menu.imageCount = kFramesInFlight;
+    menu.renderPass = s_swapRenderPass;
+    menu.getProcAddr = vkGetInstanceProcAddr;
+    menu.wait = [](void *) { WaitIdle(); };
+    menu.present = [](void *, unsigned, unsigned, void (*draw)(VkCommandBuffer, void *), void *data) {
+        auto cmd = s_frames[s_frameSlot].cmd;
+        BeginSwapPass(cmd);
+        draw(cmd, data);
+        vkCmdEndRenderPass(cmd);
+        s_menuDrawn = true;
+        return true;
+    };
+    frame.renderWidth = s_swapExtent.width;
+    frame.renderHeight = s_swapExtent.height;
+    // Both ImGui backends can submit atlas uploads to the game's queue.
+    std::lock_guard<std::recursive_mutex> lock(s_queueMutex);
+    wo_vulkan_menu_setup(&menu);
+    return wo_vulkan_menu_frame(&frame);
+}
+#endif
+
+void EndFrame(ImDrawData *drawData)
+{
+    if (!s_frameActive)
+        return;
+    PerFrame &f = s_frames[s_frameSlot];
+    if (!s_menuDrawn)
     {
-        // uploading a changed font atlas submits to the queue
-        std::lock_guard<std::recursive_mutex> lock(s_queueMutex);
-        ImGui_ImplVulkan_RenderDrawData(drawData, f.cmd);
+        BeginSwapPass(f.cmd);
+        if (drawData && s_imguiReady)
+        {
+            std::lock_guard<std::recursive_mutex> lock(s_queueMutex);
+            ImGui_ImplVulkan_RenderDrawData(drawData, f.cmd);
+        }
+        vkCmdEndRenderPass(f.cmd);
     }
-    vkCmdEndRenderPass(f.cmd);
     vkEndCommandBuffer(f.cmd);
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

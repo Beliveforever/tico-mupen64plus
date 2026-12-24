@@ -28,8 +28,7 @@
 
 #ifdef WOPLAY_TICO
 #include "../../woplay-sdk/tools/cores/native/tico_glass.h"
-extern "C" unsigned long long WoPlayUploadMenuTexture(const unsigned char*,int,int);
-extern "C" void WoPlayReleaseMenuTexture(unsigned long long);
+namespace TicoVulkan { bool DrawMenu(WoPauseFrame &); }
 #include "../../woplay-sdk/tools/cores/native/native_game.h"
 extern std::string WoPlayStatePath(int slot);
 extern void WoPlayBackdrop(WoPauseFrame &);
@@ -2658,6 +2657,7 @@ static void WoPlayPauseFrame(WoPauseFrame &frame) {
     frame.occupied = occupiedSlots;
     WoPlayBackdrop(frame);
 }
+static bool WoPlayDrawMenu(WoPauseFrame &frame) { return TicoVulkan::DrawMenu(frame); }
 #define WOPLAY_MUPEN64PLUS
 #include "../../woplay-sdk/tools/cores/native/tico_glass_page.inl"
 #endif

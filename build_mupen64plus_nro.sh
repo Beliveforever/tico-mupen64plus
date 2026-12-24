@@ -160,7 +160,7 @@ COMMON_FLAGS="$COMMON_FLAGS -I$PARALLEL_RDP/volk -I$PARALLEL_RDP/vulkan-headers/
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/custom -I$ROOT_DIR/mupen64plus-core/src -I$ROOT_DIR/mupen64plus-core/src/api -I$ROOT_DIR/mupen64plus-core/subprojects/md5"
 COMMON_FLAGS="$COMMON_FLAGS -I$ROOT_DIR/rcheevos/include -DRC_CLIENT_SUPPORTS_HASH"
 COMMON_FLAGS="$COMMON_FLAGS -specs=$LIBNX/switch.specs"
-if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_TICO -I$ROOT_DIR/woplay-sdk/host/tico/deps/usbhsfs/include"; fi
+if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then COMMON_FLAGS="$COMMON_FLAGS -DWOPLAY_TICO -DWOPLAY_SIMPLE_VULKAN -I$ROOT_DIR/woplay-sdk/host/tico/deps/usbhsfs/include"; fi
 CXXFLAGS="$COMMON_FLAGS -std=gnu++17 -fvisibility-inlines-hidden -fno-rtti -fno-exceptions"
 
 TICO_SOURCES=(
@@ -244,7 +244,7 @@ LIBS="$LIBS -lcurl -lsodium -lmbedtls -lmbedx509 -lmbedcrypto -larchive -lbz2 -l
 LIBS="$LIBS -lusbhsfs -lusbntfs -lnx -lm -lstdc++ -lpthread"
 if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
     LINK_FLAGS="$LINK_FLAGS -Wl,--wrap=main,--wrap=envSetNextLoad -L$ROOT_DIR/woplay-sdk/host/tico/deps/usbhsfs/lib"
-    LIBS="$LIBS -L$WOPLAY_NATIVE_BUILD -L$WOPLAY_NATIVE_BUILD/sdk $WOPLAY_NATIVE_BUILD/tico-menu.o -lexpat -lzstd -lwoplay_tico -lwoplay_native -lgbs_emulation -lgbs_core_common -lmbedcrypto"
+    LIBS="$LIBS -L$WOPLAY_NATIVE_BUILD -L$WOPLAY_NATIVE_BUILD/sdk $WOPLAY_NATIVE_BUILD/vulkan-menu.o -lexpat -lzstd -lwoplay_tico -lwoplay_native -lgbs_emulation -lgbs_core_common -lmbedcrypto"
 fi
 
 "$CXX" $LINK_FLAGS "${OBJS[@]}" "$CORE_LIB" "${GLSLANG_LIBS[@]}" \
