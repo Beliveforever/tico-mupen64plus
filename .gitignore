@@ -31,5 +31,10 @@ build_tico_standalone
 # a copy of the Switch config (sdmc:/tico/config/cores/), not part of the build
 /mupen64plus.jsonc
 
+# Local WoPlay build trees, staging copies and compiler logs
+/build/
+/build-wo-*.log
+/wo-*.log
+
 # TicoSecure build secret (shared with tico)
 /tico/TicoSecret.h
