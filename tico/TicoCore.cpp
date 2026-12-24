@@ -174,13 +174,18 @@ void TicoCore::LoadSaveData()
     for (size_t i = 0; i < components.size(); i++)
     {
         const SaveComponent &c = components[i];
-        std::ifstream file(base + c.extension, std::ios::binary);
+        std::string path = base + c.extension;
+        // An interrupted replacement may have left only the previous save.
+        if (!TicoSafeFile::Exists(path) && TicoSafeFile::Exists(path + ".previous") &&
+            rename((path + ".previous").c_str(), path.c_str()) != 0)
+            path += ".previous";
+        std::ifstream file(path, std::ios::binary);
         if (!file || c.offset + c.size > total)
             continue;
         file.read((char *)saves + c.offset, (std::streamsize)c.size);
         loaded[i] = file.gcount() > 0;
         if (loaded[i])
-            tico_debug_log("Loaded %s from %s%s", c.label, base.c_str(), c.extension);
+            tico_debug_log("Loaded %s from %s", c.label, path.c_str());
     }
 
     // Older builds kept everything in one .srm, laid out like the core's

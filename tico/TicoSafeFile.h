@@ -54,34 +54,43 @@ inline bool ReadAll(const std::string &path, std::vector<unsigned char> &out)
     return ok;
 }
 
-inline bool SameContents(const std::string &path, const void *data, size_t size)
+// Rotate within backups/ only. Moving the live save across directories
+// can become a copy followed by a failed unlink on an emulated SD card.
+inline bool BackupCopy(const std::string &path, int keep, const std::vector<unsigned char> &data)
 {
-    std::vector<unsigned char> current;
-    return ReadAll(path, current) && current.size() == size &&
-           std::equal(current.begin(), current.end(), (const unsigned char *)data);
-}
-
-/// Moves @p path to backups/<name>.1, shifting older backups up and dropping
-/// the one past @p keep. With keep 0 the file is just removed.
-inline void Rotate(const std::string &path, int keep)
-{
-    if (keep <= 0)
-    {
-        remove(path.c_str());
-        return;
-    }
+    if (keep <= 0 || data.empty())
+        return true;
     MakeBackupDir(path);
-    remove(BackupPath(path, keep).c_str());
-    for (int n = keep - 1; n >= 1; --n)
-        rename(BackupPath(path, n).c_str(), BackupPath(path, n + 1).c_str());
-    rename(path.c_str(), BackupPath(path, 1).c_str());
+    const auto backup = BackupPath(path, 1);
+    const auto tmp = backup + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp)
+        return false;
+    const bool written = fwrite(data.data(), 1, data.size(), fp) == data.size();
+    if (fclose(fp) == 0 && written)
+    {
+        remove(BackupPath(path, keep).c_str());
+        for (int n = keep - 1; n >= 1; --n)
+            rename(BackupPath(path, n).c_str(), BackupPath(path, n + 1).c_str());
+        if (rename(tmp.c_str(), backup.c_str()) == 0)
+            return true;
+    }
+    remove(tmp.c_str());
+    return false;
 }
 
 /// Writes @p data to @p path safely, keeping @p keep earlier versions.
 inline bool Write(const std::string &path, const void *data, size_t size, int keep, bool state = false)
 {
-    if (!state && Exists(path) && SameContents(path, data, size))
-        return true;
+    const bool exists = Exists(path);
+    std::vector<unsigned char> current;
+    if (exists && !state)
+    {
+        if (!ReadAll(path, current))
+            return false;
+        if (current.size() == size && std::equal(current.begin(), current.end(), (const unsigned char *)data))
+            return true;
+    }
     const std::string tmp = path + ".tmp";
     FILE *fp = fopen(tmp.c_str(), "wb");
     if (!fp)
@@ -95,48 +104,26 @@ inline bool Write(const std::string &path, const void *data, size_t size, int ke
         remove(tmp.c_str()); // the old file is untouched
         return false;
     }
-    if (state && Exists(path))
+    const auto previous = path + ".previous";
+    if (exists)
     {
-        // A cross-directory rename can be a copy+delete on emulated SD.
-        // Keep one previous state beside the slot, never deleting the active file.
-        const auto previous = path + ".previous";
         remove(previous.c_str());
         if (rename(path.c_str(), previous.c_str()) != 0)
         {
             remove(tmp.c_str());
             return false;
         }
-        if (rename(tmp.c_str(), path.c_str()) != 0)
-        {
-            rename(previous.c_str(), path.c_str());
-            remove(tmp.c_str());
-            return false;
-        }
-        return true;
     }
-    if (Exists(path))
-        Rotate(path, keep);
-    return rename(tmp.c_str(), path.c_str()) == 0;
-}
-
-/// Copies @p path into its backups (for a file the core keeps open and writes
-/// in place), unless the newest backup already matches it.
-inline void BackupCopy(const std::string &path, int keep)
-{
-    std::vector<unsigned char> data;
-    if (keep <= 0 || !ReadAll(path, data) || data.empty())
-        return;
-    if (SameContents(BackupPath(path, 1), data.data(), data.size()))
-        return;
-    MakeBackupDir(path);
-    remove(BackupPath(path, keep).c_str());
-    for (int n = keep - 1; n >= 1; --n)
-        rename(BackupPath(path, n).c_str(), BackupPath(path, n + 1).c_str());
-    if (FILE *fp = fopen(BackupPath(path, 1).c_str(), "wb"))
+    if (rename(tmp.c_str(), path.c_str()) != 0)
     {
-        fwrite(data.data(), 1, data.size(), fp);
-        fclose(fp);
+        if (exists)
+            rename(previous.c_str(), path.c_str());
+        remove(tmp.c_str());
+        return false;
     }
+    if (!state && exists && BackupCopy(path, keep, current))
+        remove(previous.c_str());
+    return true;
 }
 
 } // namespace TicoSafeFile
