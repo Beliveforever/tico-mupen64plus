@@ -29,12 +29,9 @@
 #endif
 
 #ifdef __SWITCH__
-// Minimal libnx declarations to pin the timeline worker thread without pulling
-// <switch.h> (whose global-namespace typedefs clash with Granite headers).
-extern "C" uint32_t svcSetThreadCoreMask(uint32_t handle, int32_t preferred_core, uint64_t affinity_mask);
+extern "C" void tico_schedule_worker(const char *, int, unsigned);
 extern "C" void armDCacheClean(void *addr, size_t size);
 extern "C" void armDCacheFlush(void *addr, size_t size);
-#define TICO_CUR_THREAD_HANDLE 0xFFFF8000u
 #endif
 
 #ifndef PARALLEL_RDP_SHADER_DIR
@@ -63,6 +60,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
 	BufferCreateInfo info = {};
 	info.size = rdram_size;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+#ifdef __SWITCH__
+	info.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+#endif
 	info.domain = BufferDomain::CachedCoherentHostPreferCached;
 	info.misc = BUFFER_MISC_ZERO_INITIALIZE_BIT;
 
@@ -194,6 +194,9 @@ void CommandProcessor::begin_frame_context()
 {
 	flush();
 	drain_command_ring();
+#ifdef __SWITCH__
+	renderer.log_pass_counts();
+#endif
 	device.next_frame_context();
 }
 
@@ -753,6 +756,10 @@ void CommandProcessor::op_fill_rectangle(const uint32_t *words)
 	setup.yh = yh;
 	setup.flags = TRIANGLE_SETUP_FLIP_BIT | TRIANGLE_SETUP_DISABLE_UPSCALING_BIT;
 
+#ifdef __SWITCH__
+	if (renderer.try_fill_rows(setup))
+		return;
+#endif
 	renderer.draw_flat_primitive(setup);
 }
 
@@ -1141,8 +1148,25 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 			vi.scanout_memory_range(offset, length);
 			renderer.resolve_coherency_external(offset, length);
 		}
-		// VI reads RDRAM on the GPU; CPU-rendered framebuffers have to reach memory.
-		clean_rdram_cache();
+#ifdef __SWITCH__
+		// RDP submissions already clean the full texture domain. VI only
+		// consumes the scanout range, including its AA/divot borders.
+		if (rdram_cache_range.ptr)
+		{
+			unsigned offset, length;
+			vi.scanout_memory_range(offset, length);
+			if (length && rdram_size)
+			{
+				const size_t start = offset % rdram_size;
+				const size_t count = std::min<size_t>(length, rdram_size);
+				const size_t first = std::min(count, rdram_size - start);
+				auto *base = rdram_cache_range.ptr + rdram_offset;
+				armDCacheClean(base + start, first);
+				if (first < count)
+					armDCacheClean(base, count - first);
+			}
+		}
+#endif
 	}
 	renderer.unlock_command_processing();
 
@@ -1272,19 +1296,13 @@ static void masked_memcpy(uint8_t * __restrict dst,
 void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 {
 #ifdef __SWITCH__
-	// This worker thread does the GPU fence waits and the RDRAM coherency memcpys
-	// (heavy when RDRAM is not imported via VK_EXT_external_memory_host and is mirrored
-	// by CPU copy every frame). It is created from the emulation thread and inherits its core
-	// (core 1 on the libretro Switch path), where it competes with the emulator for CPU
-	// on every SyncFull. Pin it to core 0, which is otherwise idle in that layout
-	// (emu = core 1, audio = core 2).
+	// CPU 3 is only available under some launchers. Share 2 with the
+	// present loop while it is blocked on the swapchain otherwise.
+	static thread_local bool scheduled = false;
+	if (!scheduled)
 	{
-		static thread_local bool pinned_to_core0 = false;
-		if (!pinned_to_core0)
-		{
-			svcSetThreadCoreMask(TICO_CUR_THREAD_HANDLE, 0, 1u << 0);
-			pinned_to_core0 = true;
-		}
+		tico_schedule_worker("RDP fences", 3, (1u << 3) | (1u << 2));
+		scheduled = true;
 	}
 #endif
 	if (work.fence)

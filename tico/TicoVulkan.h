@@ -63,7 +63,8 @@ const tico_vk_interface *CoreInterface();
 uint32_t AdvanceCoreFrame();
 
 /// The image paraLLEl last put in `slot`, if any.
-bool CoreImage(uint32_t slot, VkImage &image, VkImageLayout &layout);
+bool CoreImage(uint32_t slot, VkImage &image, VkImageLayout &layout, VkImageView &view,
+               unsigned width, unsigned height);
 
 /// Slot of the frame being recorded, 0..kFramesInFlight-1.
 uint32_t FrameIndex();

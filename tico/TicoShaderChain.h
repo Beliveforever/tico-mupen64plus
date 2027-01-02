@@ -50,15 +50,16 @@ public:
     /// A new frame from a hardware-rendered core: the next Process copies
     /// `width` x `height` of `image` (in `layout`, left in it afterwards) into
     /// the source on the GPU.
-    void SetSourceImage(VkImage image, VkImageLayout layout, unsigned width, unsigned height);
+    void SetSourceImage(VkImage image, VkImageLayout layout, unsigned width, unsigned height, VkImageView opaqueView);
 
     /// Record the passes into `cmd` and return the final image for ImGui, or
     /// ImTextureID_Invalid if there is nothing to show yet.
     ImTextureID Process(VkCommandBuffer cmd, uint32_t viewportWidth, uint32_t viewportHeight,
                         float coreAspect, double coreFps);
 
-    /// The last pass's image from the latest Process, in
-    /// SHADER_READ_ONLY_OPTIMAL, sized to the viewport; null before the first.
+    /// Last sampled image, in SHADER_READ_ONLY_OPTIMAL. With no effect,
+    /// the compositor can scale the source directly to the viewport.
+    bool DirectSource() const { return m_outputId != ImTextureID_Invalid && (m_outputId == m_sourceId || m_outputId == m_scanoutId); }
     const TicoVulkan::Image *OutputImage() const;
 
     /// Turns the picture by `quarterTurns` x 90 degrees counter-clockwise in
@@ -98,6 +99,8 @@ private:
 
     TicoVulkan::Buffer m_staging[TicoVulkan::kFramesInFlight];
     TicoVulkan::Image m_source;
+    TicoVulkan::Image m_scanout; // borrowed from paraLLEl, never destroyed here
+    ImTextureID m_scanoutId = ImTextureID_Invalid;
     TicoPixelFormat m_sourceFormat = TicoPixelFormat::Unknown;
     std::vector<TicoVulkan::Image> m_history; // [0] = previous frame
 
@@ -105,6 +108,8 @@ private:
     TicoVulkan::Buffer m_quadBuffer;
     VkSampler m_samplers[2][2][4] = {}; // [linear][mipmap][wrap]
 
+    ImTextureID m_sourceId = ImTextureID_Invalid;
+    uint32_t m_directWidth = 0, m_directHeight = 0;
     ImTextureID m_outputId = ImTextureID_Invalid;
 
     friend struct Runtime;

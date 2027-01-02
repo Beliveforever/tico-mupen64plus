@@ -577,6 +577,11 @@ void TicoShaderChain::Shutdown()
     for (Buffer &b : m_staging)
         TicoVulkan::DeferDestroyBuffer(b);
     TicoVulkan::DeferDestroyBuffer(m_quadBuffer);
+    TicoVulkan::UnregisterImage(m_scanoutId);
+    m_scanoutId = ImTextureID_Invalid;
+    m_scanout = {};
+    TicoVulkan::UnregisterImage(m_sourceId);
+    m_sourceId = ImTextureID_Invalid;
     TicoVulkan::DeferDestroyImage(m_source);
     for (Image &h : m_history)
         TicoVulkan::DeferDestroyImage(h);
@@ -789,10 +794,19 @@ void TicoShaderChain::SetSourceFrame(const void *data, unsigned width, unsigned 
     m_frameCount++;
 }
 
-void TicoShaderChain::SetSourceImage(VkImage image, VkImageLayout layout, unsigned width, unsigned height)
+void TicoShaderChain::SetSourceImage(VkImage image, VkImageLayout layout, unsigned width, unsigned height,
+                                     VkImageView opaqueView)
 {
     if (!image || !width || !height)
         return;
+    TicoVulkan::UnregisterImage(m_scanoutId);
+    m_scanoutId = ImTextureID_Invalid;
+    m_scanout.image = image;
+    m_scanout.view = opaqueView;
+    m_scanout.width = width;
+    m_scanout.height = height;
+    m_scanout.layout = layout;
+    m_scanout.format = VK_FORMAT_R8G8B8A8_UNORM;
     m_extImage = image;
     m_extLayout = layout;
     m_frameWidth = width;
@@ -804,6 +818,8 @@ void TicoShaderChain::SetSourceImage(VkImage image, VkImageLayout layout, unsign
 
 const TicoVulkan::Image *TicoShaderChain::OutputImage() const
 {
+    if (DirectSource())
+        return m_outputId == m_scanoutId ? &m_scanout : &m_source;
     if (!m_runtime || m_runtime->passes.empty() || !m_runtime->passes.back().output.img.image)
         return nullptr;
     return &m_runtime->passes.back().output.img;
@@ -826,6 +842,8 @@ bool TicoShaderChain::UploadSource(VkCommandBuffer cmd)
 
     if (m_source.width != m_frameWidth || m_source.height != m_frameHeight || m_sourceFormat != m_frameFormat)
     {
+        TicoVulkan::UnregisterImage(m_sourceId);
+        m_sourceId = ImTextureID_Invalid;
         TicoVulkan::DeferDestroyImage(m_source);
         for (Image &h : m_history)
             TicoVulkan::DeferDestroyImage(h);
@@ -964,8 +982,49 @@ ImTextureID TicoShaderChain::Process(VkCommandBuffer cmd, uint32_t viewportWidth
 {
     if (!m_runtime || !cmd || viewportWidth == 0 || viewportHeight == 0)
         return ImTextureID_Invalid;
+#ifdef WOPLAY_TICO
+    // VI already supplies an RGBA8 sampled image. Keep it read-only and
+    // skip the full-size channel-converting blit on the stock path.
+    if (m_extImage && m_scanout.view && m_extLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+        m_presetPath.empty() && !m_rotation && !m_smooth &&
+        ImGui::GetPlatformIO().DrawCallback_SetSamplerNearest &&
+        ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear)
+    {
+        if (m_scanoutId == ImTextureID_Invalid)
+            m_scanoutId = TicoVulkan::RegisterImage(m_scanout.view);
+        if (m_scanoutId != ImTextureID_Invalid)
+        {
+            if (!m_directWidth)
+                LOG_INFO(CHAIN_TAG, "Direct VI scanout, no staging blit");
+            m_directWidth = viewportWidth;
+            m_directHeight = viewportHeight;
+            m_outputId = m_scanoutId;
+            return m_outputId;
+        }
+    }
+#endif
     if (!UploadSource(cmd))
         return ImTextureID_Invalid;
+
+#ifdef WOPLAY_TICO
+    // The stock shader only samples RGB. The uploaded XRGB view already
+    // forces alpha to one, so let the final composition pass scale it.
+    if (m_presetPath.empty() && m_rotation == 0 && !m_smooth &&
+        m_sourceFormat == TicoPixelFormat::XRGB8888 &&
+        ImGui::GetPlatformIO().DrawCallback_SetSamplerNearest &&
+        ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear)
+    {
+        if (m_sourceId == ImTextureID_Invalid)
+            m_sourceId = TicoVulkan::RegisterImage(m_source.view);
+        if (m_sourceId != ImTextureID_Invalid)
+        {
+            m_directWidth = viewportWidth;
+            m_directHeight = viewportHeight;
+            m_outputId = m_sourceId;
+            return m_outputId;
+        }
+    }
+#endif
 
     Runtime &rt = *m_runtime;
     VkDevice dev = TicoVulkan::Ctx().device;
@@ -1240,7 +1299,9 @@ bool TicoShaderChain::ReadOutputRGBA(std::vector<uint8_t> &out, uint32_t &width,
 {
     if (!m_runtime || m_runtime->passes.empty())
         return false;
-    Image &img = m_runtime->passes.back().output.img;
+    const Image *output = OutputImage();
+    if (!output) return false;
+    const Image &img = *output;
     if (!img.image)
         return false;
     TicoVulkan::WaitIdle();
@@ -1274,6 +1335,24 @@ bool TicoShaderChain::ReadOutputRGBA(std::vector<uint8_t> &out, uint32_t &width,
     width = img.width;
     height = img.height;
     TicoVulkan::DestroyBuffer(readback);
+    // Keep screenshot and state preview dimensions identical to the frame
+    // shown by the compositor. This work is only needed on explicit capture.
+    if (DirectSource() && (width != m_directWidth || height != m_directHeight))
+    {
+        std::vector<uint8_t> scaled(size_t(m_directWidth) * m_directHeight * 4);
+        for (uint32_t y = 0; y < m_directHeight; ++y)
+        {
+            const uint32_t sy = (2 * y + 1) * height / (2 * m_directHeight);
+            for (uint32_t x = 0; x < m_directWidth; ++x)
+            {
+                const uint32_t sx = (2 * x + 1) * width / (2 * m_directWidth);
+                memcpy(&scaled[4 * (y * m_directWidth + x)], &out[4 * (sy * width + sx)], 4);
+            }
+        }
+        out.swap(scaled);
+        width = m_directWidth;
+        height = m_directHeight;
+    }
     return true;
 }
 

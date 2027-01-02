@@ -5,6 +5,7 @@
 #include "z64.h"
 #include <assert.h>
 #include <chrono>
+#include <mutex>
 
 using namespace Vulkan;
 using namespace std;
@@ -15,6 +16,8 @@ namespace RDP
 {
 const struct tico_vk_interface *vulkan;
 
+static unsigned profile_frames;
+static bool profile_enabled;
 static int cmd_cur;
 static int cmd_ptr;
 static uint32_t cmd_data[0x00040000 >> 2];
@@ -27,7 +30,47 @@ static unique_ptr<Context> context;
 static QueryPoolHandle begin_ts, end_ts;
 
 static vector<tico_vk_image> frame_images;
-static vector<ImageHandle> frame_image_handles;
+struct Scanout
+{
+	ImageHandle image;
+	ImageViewHandle view;
+	unsigned scale = 1;
+};
+// Producer and presentation timelines can advance independently. Retain
+// each submitted view through its own presentation slot's fence.
+static mutex scanout_mutex;
+static vector<Scanout> pending_scanouts, displayed_scanouts;
+static ImageHandle blank_image;
+
+static void publish_image(unsigned index, const ImageHandle &image, unsigned scale)
+{
+	ImageViewCreateInfo view = {};
+	view.image = image.get();
+	view.view_type = VK_IMAGE_VIEW_TYPE_2D;
+	view.swizzle.a = VK_COMPONENT_SWIZZLE_ONE;
+	Scanout next{image, device->create_image_view(view), scale};
+	lock_guard<mutex> lock(scanout_mutex);
+	swap(pending_scanouts[index], next);
+}
+
+extern "C" VkImageView tico_pin_scanout(unsigned slot, VkImage expected, unsigned *scale)
+{
+	Scanout retired;
+	lock_guard<mutex> lock(scanout_mutex);
+	if (slot >= pending_scanouts.size())
+		return VK_NULL_HANDLE;
+	auto &shown = displayed_scanouts[slot];
+	auto &pending = pending_scanouts[slot];
+	if (pending.image && pending.image->get_image() == expected)
+	{
+		swap(retired, shown);
+		swap(shown, pending);
+	}
+	if (!shown.image || shown.image->get_image() != expected)
+		return VK_NULL_HANDLE;
+	*scale = shown.scale;
+	return shown.view ? shown.view->get_view() : VK_NULL_HANDLE;
+}
 unsigned width, height;
 unsigned overscan;
 unsigned upscaling = 1;
@@ -189,7 +232,9 @@ void begin_frame()
 	if (num_frames != frame_images.size())
 	{
 		frame_images.resize(num_frames);
-		frame_image_handles.resize(num_frames);
+		lock_guard<mutex> lock(scanout_mutex);
+		pending_scanouts.resize(num_frames);
+		displayed_scanouts.resize(num_frames);
 	}
 
 	vulkan->wait_sync_index(vulkan->handle);
@@ -218,11 +263,20 @@ bool init()
 	}
 
 	frame_images.resize(num_frames);
-	frame_image_handles.resize(num_frames);
+	pending_scanouts.resize(num_frames);
+	displayed_scanouts.resize(num_frames);
 
 	device.reset(new Device);
 	device->set_context(*context);
 	device->init_frame_contexts(num_sync_frames);
+	profile_frames = 0;
+	const char *bench = getenv("PARALLEL_RDP_BENCH");
+	profile_enabled = bench && atoi(bench) >= 2;
+	if (profile_enabled)
+		tico_m64p_log(TICO_LOG_INFO, "RDP GPU profile: validBits=%u supported=%u period=%.3f ns\n",
+		              context->get_queue_info().timestamp_valid_bits,
+		              device->get_gpu_properties().limits.timestampComputeAndGraphics,
+		              device->get_gpu_properties().limits.timestampPeriod);
 	tico_m64p_log(TICO_LOG_INFO, "Using %u sync frames for parallel-RDP.\n", num_sync_frames);
 	device->set_queue_lock(
 			[]() { vulkan->lock_queue(vulkan->handle); },
@@ -311,7 +365,9 @@ void deinit()
 {
 	begin_ts.reset();
 	end_ts.reset();
-	frame_image_handles.clear();
+	displayed_scanouts.clear();
+	pending_scanouts.clear();
+	blank_image.reset();
 	frame_images.clear();
 	frontend.reset();
 	device.reset();
@@ -364,10 +420,10 @@ static void complete_frame_error()
 	frame_images[index].create_info.components.b = VK_COMPONENT_SWIZZLE_B;
 	frame_images[index].create_info.components.a = VK_COMPONENT_SWIZZLE_A;
 
-	vulkan->set_image(vulkan->handle, &frame_images[index]);
+	publish_image(index, image, 1);
 	width = image->get_width();
 	height = image->get_height();
-	frame_image_handles[index] = image;
+	vulkan->set_image(vulkan->handle, &frame_images[index]);
 
 	device->flush_frame();
 }
@@ -421,6 +477,8 @@ void complete_frame()
 	unsigned index = vulkan->get_sync_index(vulkan->handle);
 
 	if (!image)
+		image = blank_image;
+	if (!image)
 	{
 		auto info = Vulkan::ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
 		info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -440,6 +498,7 @@ void complete_frame()
 				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 		device->submit(cmd);
+		blank_image = image;
 	}
 
 	assert(index < frame_images.size());
@@ -461,10 +520,12 @@ void complete_frame()
 	frame_images[index].create_info.components.b = VK_COMPONENT_SWIZZLE_B;
 	frame_images[index].create_info.components.a = VK_COMPONENT_SWIZZLE_A;
 
-	vulkan->set_image(vulkan->handle, &frame_images[index]);
+	// Capture the scale actually used by this VI, not a pending menu value.
+	const unsigned factor = std::max(1u, upscaling >> std::min(3u, downscaling_steps));
+	publish_image(index, image, factor);
 	width = image->get_width();
 	height = image->get_height();
-	frame_image_handles[index] = image;
+	vulkan->set_image(vulkan->handle, &frame_images[index]);
 
 	end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("Emulation", begin_ts, end_ts, "frame");
@@ -477,6 +538,17 @@ void complete_frame()
 	frontend->set_quirks(quirks);
 
 	frontend->begin_frame_context();
+	// The ring is drained here. Read only intervals retired by frame recycling,
+	// without submitting a fence or waiting for the current frame.
+	if (profile_enabled && ++profile_frames % 120 == 0)
+	{
+		device->timestamp_log([](const string &name, const TimestampIntervalReport &r) {
+			tico_m64p_log(TICO_LOG_INFO, "RDP profile %u %s %.4f ms/context %.2f calls/context\n",
+			              profile_frames, name.c_str(), 1000.0 * r.time_per_frame_context,
+			              r.accumulations_per_frame_context);
+		});
+		device->timestamp_log_reset();
+	}
 }
 }
 

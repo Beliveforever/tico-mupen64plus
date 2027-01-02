@@ -23,6 +23,7 @@
 #include <vector>
 
 extern "C" {
+VkImageView tico_pin_scanout(unsigned slot, VkImage expected, unsigned *scale);
 PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pVersion);
 }
@@ -589,13 +590,25 @@ uint32_t AdvanceCoreFrame()
     return done;
 }
 
-bool CoreImage(uint32_t slot, VkImage &image, VkImageLayout &layout)
+static unsigned baseWidth, baseHeight, outputWidth, outputHeight;
+bool CoreImage(uint32_t slot, VkImage &image, VkImageLayout &layout, VkImageView &view,
+               unsigned width, unsigned height)
 {
     std::lock_guard<std::mutex> lock(s_coreImageMutex);
     if (slot >= kFramesInFlight || !s_coreImageValid[slot])
         return false;
     image = s_coreImages[slot].create_info.image;
     layout = s_coreImages[slot].image_layout;
+    unsigned factor = 1;
+    view = tico_pin_scanout(slot, image, &factor);
+    // Blank VI transitions use a 1 by 1 placeholder. Keep the last real mode.
+    if (width >= 64 && height >= 32 && factor)
+    {
+        outputWidth = width;
+        outputHeight = height;
+        baseWidth = width / factor;
+        baseHeight = height / factor;
+    }
     return true;
 }
 
@@ -689,6 +702,10 @@ bool DrawMenu(WoPauseFrame &frame)
         s_menuDrawn = true;
         return true;
     };
+    frame.baseWidth = baseWidth;
+    frame.baseHeight = baseHeight;
+    frame.outputWidth = outputWidth;
+    frame.outputHeight = outputHeight;
     frame.renderWidth = s_swapExtent.width;
     frame.renderHeight = s_swapExtent.height;
     // Both ImGui backends can submit atlas uploads to the game's queue.

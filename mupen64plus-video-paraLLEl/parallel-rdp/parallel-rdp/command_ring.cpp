@@ -28,6 +28,10 @@
 #include "thread_id.hpp"
 #include <assert.h>
 
+#ifdef __SWITCH__
+extern "C" void tico_schedule_worker(const char *, int, unsigned);
+#endif
+
 namespace RDP
 {
 void CommandRing::init(
@@ -158,6 +162,10 @@ void CommandRing::enqueue_commands(const uint32_t *packets, size_t total_words)
 
 void CommandRing::thread_loop()
 {
+#ifdef __SWITCH__
+	// Reserve CPU 1 for R4300/RSP and CPU 2 for presentation.
+	tico_schedule_worker("RDP", 0, 1u);
+#endif
 	Util::register_thread_index(0);
 
 #ifdef PARALLEL_RDP_SHADER_DIR

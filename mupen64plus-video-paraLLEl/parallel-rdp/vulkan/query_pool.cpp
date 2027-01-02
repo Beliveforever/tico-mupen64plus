@@ -345,15 +345,17 @@ void QueryPool::begin()
 		if (pool.index == 0)
 			continue;
 
-		table.vkGetQueryPoolResults(device->get_device(), pool.pool,
-		                            0, pool.index,
-		                            pool.index * sizeof(uint64_t),
-		                            pool.query_results.data(),
-		                            sizeof(uint64_t),
-		                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-
-		for (unsigned j = 0; j < pool.index; j++)
-			pool.cookies[j]->signal_timestamp_ticks(pool.query_results[j]);
+		// The frame fences have already retired. An allocated query whose
+		// command was discarded will never become available. Drop that
+		// measurement instead of blocking frame recycling indefinitely.
+		const auto status = table.vkGetQueryPoolResults(device->get_device(), pool.pool,
+		                                               0, pool.index,
+		                                               pool.index * sizeof(uint64_t),
+		                                               pool.query_results.data(),
+		                                               sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+		if (status == VK_SUCCESS)
+			for (unsigned j = 0; j < pool.index; j++)
+				pool.cookies[j]->signal_timestamp_ticks(pool.query_results[j]);
 
 		if (device->get_device_features().host_query_reset_features.hostQueryReset)
 			table.vkResetQueryPoolEXT(device->get_device(), pool.pool, 0, pool.index);

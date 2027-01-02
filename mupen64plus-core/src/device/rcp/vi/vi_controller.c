@@ -173,6 +173,7 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 void vi_vertical_interrupt_event(void* opaque)
 {
     struct vi_controller* vi = (struct vi_controller*)opaque;
+    const uint32_t previous_override = CountPerScanlineOverride;
     if (vi->dp->do_on_unfreeze & DELAY_DP_INT)
         vi->dp->do_on_unfreeze |= DELAY_UPDATESCREEN;
     else
@@ -185,6 +186,13 @@ void vi_vertical_interrupt_event(void* opaque)
     vi->field ^= (vi->regs[VI_STATUS_REG] >> 6) & 0x1;
 
     /* schedule next vertical interrupt */
+    /* A frontend may change VI timing during updateScreen without a V_SYNC write. */
+    if (previous_override != CountPerScanlineOverride && vi->regs[VI_V_SYNC_REG] != 0) {
+        const uint32_t lines = vi->regs[VI_V_SYNC_REG] + 1;
+        vi->count_per_scanline = CountPerScanlineOverride ? CountPerScanlineOverride
+            : (vi->clock / vi->expected_refresh_rate) / lines;
+        vi->delay = lines * vi->count_per_scanline;
+    }
     if(CountPerScanlineOverride) {
         if (vi->regs[VI_V_SYNC_REG] == 0)
             vi->delay = 500000;

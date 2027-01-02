@@ -144,6 +144,10 @@ private:
 	Vulkan::BufferHandle gamma_lut;
 	Vulkan::BufferViewHandle gamma_lut_view;
 	const ShaderBank *shader_bank = nullptr;
+#if defined(__SWITCH__) && !defined(PARALLEL_RDP_SHADER_DIR)
+	Vulkan::Shader *uniform_scaler = nullptr;
+	mutable unsigned uniform_frames = 0;
+#endif
 
 	void init_gamma_table();
 	bool previous_frame_blank = false;
@@ -191,6 +195,7 @@ private:
 		int vi_offset;
 		int v_current_line;
 		bool is_pal;
+		bool uniform_lines;
 		uint32_t status;
 
 		int init_y_add;
@@ -235,6 +240,7 @@ private:
 	                                        Vulkan::Image &scale_image,
 	                                        unsigned scaling_factor, bool field_select,
 	                                        const ScanoutOptions &options) const;
+	static bool direct_vi_fetch(const Registers &regs, unsigned scale);
 	static bool need_fetch_bug_emulation(const Registers &reg, unsigned scaling_factor);
 };
 }

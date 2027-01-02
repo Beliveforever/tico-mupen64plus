@@ -34,6 +34,11 @@
 #include "shaders/slangmosh.hpp"
 #endif
 
+#ifdef __SWITCH__
+#include <mupen64plus-next_common.h>
+extern "C" void tico_schedule_worker(const char *, int, unsigned);
+#endif
+
 namespace RDP
 {
 Renderer::Renderer(CommandProcessor &processor_)
@@ -706,6 +711,74 @@ void Renderer::draw_flat_primitive(TriangleSetup &setup)
 {
 	draw_shaded_primitive(setup, {});
 }
+
+#ifdef __SWITCH__
+void Renderer::log_pass_counts()
+{
+	if (++counted_frames % 240 == 0)
+	{
+		tico_m64p_log(TICO_LOG_DEBUG, "RDP last 240 frames: row fills=%u color-only=%u upload-only=%u\n",
+		              fast_fills, color_only_pre, upload_only);
+		fast_fills = color_only_pre = upload_only = 0;
+	}
+}
+
+// Called only for FillRectangle. A full row of identical RGBA5551 pixels
+// needs neither a read of the previous samples nor per-pixel shading.
+bool Renderer::try_fill_rows(const TriangleSetup &setup)
+{
+	const auto &sc = stream.scissor_state;
+	const auto flags = stream.static_raster_state.flags;
+	const auto word = constants.fill_color;
+	if (!caps.super_sample_readback || caps.upscaling != 2 || !is_host_coherent ||
+	    validation_iface || debug_channel || fb.fmt != FBFormat::RGBA5551 ||
+	    !stream.triangle_setup.empty() || !stream.tmem_upload_infos.empty() ||
+	    !(flags & RASTERIZATION_FILL_BIT) ||
+	    (flags & (RASTERIZATION_INTERLACE_FIELD_BIT | RASTERIZATION_COPY_BIT)) ||
+	    (stream.depth_blend_state.flags & (DEPTH_BLEND_DEPTH_TEST_BIT | DEPTH_BLEND_DEPTH_UPDATE_BIT |
+	                                       DEPTH_BLEND_IMAGE_READ_ENABLE_BIT)) ||
+	    (word >> 16) != (word & 0xffffu) || (fb.addr & 7) || (rdram_offset & 3) ||
+	    fb.width < 128 || fb.width > 640 || (fb.width & 3) || sc.xlo || sc.xhi < fb.width * 4 ||
+	    setup.xh || setup.xl != int32_t((fb.width - 1) << 15) ||
+	    (sc.ylo & 3) || (sc.yhi & 3) || (setup.yh & 3) || setup.yl <= setup.yh)
+		return false;
+
+	const unsigned first = std::max(sc.ylo, unsigned(setup.yh)) / 4;
+	const unsigned end = std::min(sc.yhi, unsigned(setup.yl) + 1) / 4;
+	if (end <= first || end - first < 32 || fb.addr + end * fb.width * 2 > rdram_size)
+		return false;
+
+	// Same representation as fill_color(), store_vram_color() and SSAA
+	// resolve. Hidden coverage belongs to the samples only. The host sees
+	// the resolved pixels and the reference must match them on the next Pre.
+	const size_t offset = fb.addr + first * fb.width * 2;
+	const size_t length = (end - first) * fb.width * 2;
+	const uint32_t coverage = (word & 1) ? 0x03030303u : 0;
+	ensure_command_buffer();
+	auto &cmd = *stream.cmd;
+	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+	            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	for (unsigned i = 0; i < 4; i++)
+	{
+		const size_t sample = offset + i * rdram_size;
+		cmd.fill_buffer(*upscaling_multisampled_rdram, word, sample, length);
+		cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, coverage, sample / 2, length / 2);
+	}
+	cmd.fill_buffer(*upscaling_reference_rdram, word, offset, length);
+	cmd.fill_buffer(*rdram, word, rdram_offset + offset, length);
+	cmd.barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+	            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+	// Keep random seeds and host-visible fence accounting in step with a draw.
+	base_primitive_index++;
+	pending_render_passes_upscaled++;
+	pending_primitives_upscaled++;
+	fast_fills++;
+	maintain_queues();
+	return true;
+}
+#endif
 
 static int normalize_dzpix(int dz)
 {
@@ -1499,6 +1572,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	stream.state_indices.add(indices);
 
 	fb.color_write_pending = true;
+	if (stream.depth_blend_state.flags & DEPTH_BLEND_DEPTH_TEST_BIT)
+		fb.depth_test_pending = true;
 	if (stream.depth_blend_state.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT)
 		fb.depth_write_pending = true;
 	pending_primitives++;
@@ -2066,7 +2141,14 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 		break;
 	}
 
-	submit_update_upscaled_domain(cmd, stage, fb.addr, fb.depth_addr,
+	// The Pre shader already omits the second copy when the addresses
+	// match. Reuse that variant for color-only batches. Never change the
+	// actual depth address used by depth test, blend or resolve.
+	const bool color_only = stage == ResolveStage::Pre && caps.super_sample_readback &&
+	                        !fb.depth_test_pending && !fb.depth_write_pending;
+	if (color_only && fb.addr != fb.depth_addr)
+		color_only_pre++;
+	submit_update_upscaled_domain(cmd, stage, fb.addr, color_only ? fb.addr : fb.depth_addr,
 	                              fb.width, fb.deduced_height, pixel_size_log2);
 }
 
@@ -2276,6 +2358,15 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 
 void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 {
+	// A texture upload can force a batch without a single rasterizable span.
+	// Keep TMEM visible to subsequent draws, but skip all framebuffer work.
+	if (caps.super_sample_readback && (!fb.width || !fb.deduced_height || stream.span_info_jobs.empty()))
+	{
+		upload_only++;
+		if (!stream.tmem_upload_infos.empty())
+			update_tmem_instances(cmd);
+		return;
+	}
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 1)
@@ -2473,6 +2564,7 @@ void Renderer::reset_context()
 	fb.deduced_height = 0;
 	fb.color_write_pending = false;
 	fb.depth_write_pending = false;
+	fb.depth_test_pending = false;
 
 	stream.tmem_upload_infos.clear();
 }
@@ -3562,6 +3654,14 @@ bool Renderer::supports_subgroup_size_control(uint32_t minimum_size, uint32_t ma
 void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineCompile &compile) const
 {
 	auto start_ts = device->write_calibrated_timestamp();
+#ifdef __SWITCH__
+	static thread_local bool scheduled = false;
+	if (!scheduled)
+	{
+		tico_schedule_worker("RDP pipelines", 3, 0xdu);
+		scheduled = true;
+	}
+#endif
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	auto end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("RDP Pipeline", std::move(start_ts), std::move(end_ts),

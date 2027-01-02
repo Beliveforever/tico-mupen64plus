@@ -28,6 +28,12 @@
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
+#ifdef __SWITCH__
+#include <mupen64plus-next_common.h>
+static const uint32_t uniform_scaler_spv[] =
+#include "shaders/vi_uniform.inc"
+;
+#endif
 #endif
 
 namespace RDP
@@ -130,6 +136,15 @@ void VideoInterface::set_hidden_rdram(const Vulkan::Buffer *hidden_rdram_)
 void VideoInterface::set_shader_bank(const ShaderBank *bank)
 {
 	shader_bank = bank;
+#if defined(__SWITCH__) && !defined(PARALLEL_RDP_SHADER_DIR)
+	// Same image, gamma LUT and specialization slots as vi_scale. The
+	// affine transform replaces both the scanline table and the old push block.
+	auto layout = bank->vi_scale->get_layout();
+	layout.sets[0].sampled_texel_buffer_mask &= ~(1u << 1);
+	layout.sets[0].array_size[1] = 0;
+	layout.push_constant_size = 4 * sizeof(int32_t);
+	uniform_scaler = device->request_shader(uniform_scaler_spv, sizeof(uniform_scaler_spv), &layout);
+#endif
 }
 
 static VkPipelineStageFlagBits layout_to_stage(VkImageLayout layout)
@@ -295,6 +310,7 @@ VideoInterface::Registers VideoInterface::decode_vi_registers(HorizontalInfoLine
 
 	if (degenerate_y || !per_line_state.ended)
 	{
+		reg.uniform_lines = !degenerate_y;
 		int x_start = (vi_registers[unsigned(VIRegister::XScale)] >> 16) & 0xfff;
 		int x_add = vi_registers[unsigned(VIRegister::XScale)] & 0xfff;
 		int h_start = (vi_registers[unsigned(VIRegister::HStart)] >> 16) & 0x3ff;
@@ -400,6 +416,15 @@ bool VideoInterface::need_fetch_bug_emulation(const Registers &regs, unsigned sc
 	return regs.init_y_add < 1024 && scaling_factor == 1;
 }
 
+// extract_vram outputs full coverage when VI AA is disabled. Without
+// dither reconstruction vi_fetch and vi_divot then only copy colors.
+// Preserve the two-layer fetch-bug emulation at native resolution.
+bool VideoInterface::direct_vi_fetch(const Registers &regs, unsigned scale)
+{
+	return !(regs.status & (VI_CONTROL_META_AA_BIT | VI_CONTROL_DITHER_FILTER_ENABLE_BIT)) &&
+	       !need_fetch_bug_emulation(regs, scale);
+}
+
 Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsigned scaling_factor) const
 {
 	auto async_cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
@@ -421,9 +446,9 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 		start_ts = async_cmd->write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	// Need to sample a 2-pixel border to have room for AA filter and divot.
-	int extract_width = regs.max_x + 2 + 4 + int(divot) * 2;
-	// 1 pixel border on top and bottom.
-	int extract_height = regs.max_y + 1 + 4;
+	const bool direct = direct_vi_fetch(regs, scaling_factor);
+	int extract_width = regs.max_x + (direct ? 3 : 6 + int(divot) * 2);
+	int extract_height = regs.max_y + (direct ? 2 : 5);
 
 	Vulkan::ImageCreateInfo rt_info = Vulkan::ImageCreateInfo::render_target(
 			extract_width,
@@ -475,8 +500,8 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 		push.fb_offset = regs.vi_offset >> 1;
 
 	push.fb_width = regs.vi_width;
-	push.x_offset = divot ? -3 : -2;
-	push.y_offset = -2;
+	push.x_offset = direct ? 0 : (divot ? -3 : -2);
+	push.y_offset = direct ? 0 : -2;
 	push.x_res = extract_width;
 	push.y_res = extract_height;
 
@@ -868,17 +893,42 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 	push.frame_count = frame_count;
 
 	cmd.set_opaque_state();
-#ifdef PARALLEL_RDP_SHADER_DIR
-	cmd.set_program("rdp://fullscreen.vert", "rdp://vi_scale.frag", {
-			{ "DEBUG_ENABLE", debug_channel ? 1 : 0 },
-	});
-#else
-	cmd.set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_scale));
+	int draw_start = regs.h_start, draw_width = regs.h_res;
+#if defined(__SWITCH__) && !defined(PARALLEL_RDP_SHADER_DIR)
+	if (uniform_scaler && !debug_channel && regs.uniform_lines && !degenerate && !fetch_bug &&
+	    !(regs.status & (VI_CONTROL_SERRATE_BIT | VI_CONTROL_GAMMA_DITHER_ENABLE_BIT)) &&
+	    regs.h_res_clamp > 0 && regs.v_start >= 0 && unsigned(regs.v_start) / scaling_factor < VI_MAX_OUTPUT_SCANLINES)
+	{
+		const auto &line = lines.lines[unsigned(regs.v_start) / scaling_factor];
+		const int32_t transform[] = {
+			line.x_start + (int(crop_left) - line.h_start) * line.x_add,
+			line.y_start + (int(crop_top) - regs.v_start - line.y_base) * line.y_add,
+			line.x_add, line.y_add
+		};
+		cmd.set_program(device->request_program(shader_bank->fullscreen, uniform_scaler));
+		cmd.set_specialization_constant(2, unsigned(((transform[1] | line.y_add) & 1023) != 0));
+		cmd.push_constants(transform, 0, sizeof(transform));
+		// The fixed scissor replaces the two per-fragment horizontal tests.
+		draw_start = regs.h_start_clamp;
+		draw_width = regs.h_res_clamp;
+		if (++uniform_frames == 1)
+			tico_m64p_log(TICO_LOG_DEBUG, "VI uniform scaler: step=%d,%d origin=%d,%d\n",
+			              line.x_add, line.y_add, transform[0], transform[1]);
+	}
+	else
 #endif
+	{
+#ifdef PARALLEL_RDP_SHADER_DIR
+		cmd.set_program("rdp://fullscreen.vert", "rdp://vi_scale.frag", {
+				{ "DEBUG_ENABLE", debug_channel ? 1 : 0 },
+		});
+#else
+		cmd.set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_scale));
+#endif
+		bind_horizontal_info_view(cmd, lines);
+		cmd.push_constants(&push, 0, sizeof(push));
+	}
 	cmd.set_buffer_view(1, 0, *gamma_lut_view);
-	bind_horizontal_info_view(cmd, lines);
-
-	cmd.push_constants(&push, 0, sizeof(push));
 
 	const auto shift_rect = [](VkRect2D &rect, int x, int y) {
 		rect.offset.x += x;
@@ -903,14 +953,25 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 			rect.extent.height = 0;
 	};
 
-	if (!degenerate && divot_image && regs.h_res > 0 && regs.v_res > 0)
+	if (!degenerate && divot_image && draw_width > 0 && regs.v_res > 0)
 	{
-		VkRect2D rect = {{ regs.h_start, regs.v_start }, { uint32_t(regs.h_res), uint32_t(regs.v_res) }};
+		VkRect2D rect = {{ draw_start, regs.v_start }, { uint32_t(draw_width), uint32_t(regs.v_res) }};
 		shift_rect(rect, -int(crop_left), -int(crop_top));
 
 		if (rect.extent.width > 0 && rect.extent.height > 0)
 		{
-			cmd.set_texture(0, 0, divot_image->get_view());
+			// extract_vram writes a 2D storage image. The scaler reads a
+			// 2D-array texture even when a single layer is needed.
+			Vulkan::ImageViewHandle array_view;
+			if (direct_vi_fetch(regs, scaling_factor))
+			{
+				Vulkan::ImageViewCreateInfo view = {};
+				view.image = divot_image;
+				view.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+				view.layers = 1;
+				array_view = device->create_image_view(view);
+			}
+			cmd.set_texture(0, 0, array_view ? *array_view : divot_image->get_view());
 			cmd.set_scissor(rect);
 			cmd.draw(3);
 		}
@@ -1343,16 +1404,20 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	// so that we can run higher-priority compute shading workload async in the async queue.
 	// We also get to take advantage of framebuffer compression FWIW.
 
-	Vulkan::ImageHandle aa_image;
-	if (!degenerate)
-		aa_image = aa_fetch_stage(*cmd, *vram_image, regs, scaling_factor);
-
-	// Divot pass
 	Vulkan::ImageHandle divot_image;
-	if (divot && !degenerate)
-		divot_image = divot_stage(*cmd, *aa_image, regs, scaling_factor);
-	else
-		divot_image = std::move(aa_image);
+	if (!degenerate)
+	{
+		if (direct_vi_fetch(regs, scaling_factor))
+			divot_image = std::move(vram_image);
+		else
+		{
+			auto aa_image = aa_fetch_stage(*cmd, *vram_image, regs, scaling_factor);
+			if (divot)
+				divot_image = divot_stage(*cmd, *aa_image, regs, scaling_factor);
+			else
+				divot_image = std::move(aa_image);
+		}
+	}
 
 	// Scale pass
 	bool is_final_pass = !downscale_steps || scaling_factor <= 1;

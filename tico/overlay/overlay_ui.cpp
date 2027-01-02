@@ -1154,8 +1154,8 @@ std::string BuildTitle() {
         break;
     case MenuScreen::SettingsCategories:
     case MenuScreen::SettingsOptions:
-        // the panel names the category itself
-        title = TrOr("emulator_settings", "Settings");
+        title = s_menu == MenuScreen::SettingsOptions && ShaderCategoryActive()
+            ? TrOr("emulator_shader", "Shader") : TrOr("emulator_settings", "Settings");
         break;
     case MenuScreen::QuickMenu:
     default:
@@ -2029,6 +2029,17 @@ void RenderHud(ImDrawList* dl, ImVec2 display_size) {
     const float scale = ImGui::GetIO().FontGlobalScale;
     ImFont* font = ImGui::GetFont();
     const float font_size = ImGui::GetFontSize() * 0.6f;
+#ifdef WOPLAY_TICO
+    // Bake the complete counter alphabet before the first atlas upload. A
+    // menu transition may otherwise leave new HUD digits in a partial update.
+    static float bakedSize = 0.0f;
+    if (bakedSize != font_size) {
+        ImFontBaked* baked = font->GetFontBaked(font_size);
+        for (const char c : std::string_view("0123456789 FPSx>"))
+            baked->FindGlyph(c);
+        bakedSize = font_size;
+    }
+#endif
     const float margin = 12.0f * scale;
     const float pad_x = 10.0f * scale;
     const float pad_y = 4.0f * scale;

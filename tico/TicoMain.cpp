@@ -8,7 +8,11 @@
 /// (the quick menu is open) pauses the game. The renderer is fixed at launch:
 /// paraLLEl-RDP on Vulkan, or GLideN64 on OpenGL (NVC0 or Zink).
 
+#ifdef WOPLAY_TICO
+#include "WoPlayAudio.h"
+#else
 #include "TicoAudio.h"
+#endif
 #include "TicoSession.h"
 #include "TicoConfig.h"
 #include "TicoCore.h"
@@ -85,6 +89,11 @@ namespace OverlayConfig = SwitchFrontend::TicoConfig;
 using SwitchFrontend::OverlayTranslation::tr;
 
 static std::unique_ptr<TicoCore> g_core;
+#ifdef WOPLAY_TICO
+static std::mutex g_pendingMutex;
+static std::map<std::string, std::string> g_pendingOptions;
+static std::atomic<bool> g_optionsPending{false};
+#endif
 #ifdef TICO_HAVE_VULKAN
 static std::unique_ptr<TicoShaderChain> g_chain; // Vulkan only
 using GameCommandBuffer = VkCommandBuffer;
@@ -133,8 +142,12 @@ static float g_hudFps = 0.0f;
 
 static bool g_running = true;
 static bool g_exitToTico = false;
+#ifdef WOPLAY_TICO
+static WoPlayAudio g_audio;
+#else
 static TicoAudio g_audio;
 static SDL_AudioDeviceID g_audioDevice = 0;
+#endif
 static SDL_GameController *g_controllers[4] = {nullptr, nullptr, nullptr, nullptr};
 static bool g_controllersDirty = true;
 static u8 g_lastOperationMode = 255;
@@ -251,6 +264,21 @@ static auto WithEmulatorRunning(Fn fn) -> decltype(fn())
 // Emulation thread: paraLLEl-RDP scanned out a frame into its current slot.
 static void PresentVulkanFromCore(unsigned width, unsigned height)
 {
+#ifdef WOPLAY_TICO
+    // Only the emulation thread may update the live RDP, VI and RSP state.
+    if (g_optionsPending.load(std::memory_order_acquire) && g_core)
+    {
+        std::map<std::string, std::string> options;
+        {
+            std::lock_guard<std::mutex> lock(g_pendingMutex);
+            options.swap(g_pendingOptions);
+            g_optionsPending.store(false, std::memory_order_release);
+        }
+        for (const auto &option : options)
+            g_core->SetOption(option.first, option.second);
+        g_core->ApplyOptions();
+    }
+#endif
     const uint32_t slot = TicoVulkan::AdvanceCoreFrame();
     if (g_core && width && height)
         g_core->SetFrameSize((int)width, (int)height);
@@ -280,6 +308,173 @@ static void PinCurrentThreadToCore(int core, const char *label)
     else
         LOG_INFO("HOME", "Pinned %s thread to core %d", label, core);
 }
+
+#ifdef WOPLAY_TICO
+// Only request rates advertised by Horizon, for active handheld gameplay.
+// Never write a persistent clock profile, lower an existing boost, or fight
+// a rate change from another owner (system power policy, sys-clk, etc.).
+class HandheldGpu
+{
+    ClkrstSession session{};
+    AppletHookCookie cookie{};
+    u32 previous = 0, applied = 0;
+    bool attempted = false, opened = false;
+    Service clockManager{};
+    u32 temporary = 0;
+    u64 checkAt = 0;
+
+    // Stable prefix of sys-clk IPC v4 GetCurrentContext. Extensions after
+    // the override array vary across builds, so do not read those fields.
+    struct ClockContext
+    {
+        u8 enabled;
+        u64 title;
+        u32 profile;
+        u32 configured[3], measured[3], overrides[3];
+    };
+    static_assert(offsetof(ClockContext, overrides) == 44);
+
+    Result Override(u32 frequency)
+    {
+        const struct { u32 module, hz; } request{1, frequency};
+        return serviceDispatchIn(&clockManager, 8, request);
+    }
+
+    bool RequestManaged(u32 frequency)
+    {
+        // Query Atmosphere first. smGetService alone can wait forever
+        // on devices which do not have a clock manager installed.
+        const SmServiceName name = smEncodeName("sys:clk");
+        u8 present = 0;
+        if (R_FAILED(tipcDispatchInOut(smGetServiceSessionTipc(), 65100, name, present)) || !present)
+            return false;
+        if (R_FAILED(smGetService(&clockManager, "sys:clk"))) return true;
+        u32 api = 0;
+        ClockContext context{};
+        Result rc = serviceDispatchOut(&clockManager, 0, api);
+        if (R_SUCCEEDED(rc) && api == 4)
+            rc = serviceDispatchOut(&clockManager, 2, context);
+        // Never take ownership of a user's existing temporary override.
+        if (R_SUCCEEDED(rc) && context.enabled && !context.overrides[1])
+        {
+            rc = Override(frequency);
+            if (R_SUCCEEDED(rc)) temporary = frequency;
+        }
+        LOG_INFO("CORE", "GPU manager: api=%u enabled=%u previous=%u temporary=%u rc=0x%x",
+                 api, context.enabled, context.overrides[1], temporary, rc);
+        return true;
+    }
+
+    static void Notify(AppletHookType type, void *data)
+    {
+        if (type == AppletHookType_OnFocusState || type == AppletHookType_OnOperationMode ||
+            type == AppletHookType_OnExitRequest || type == AppletHookType_OnPerformanceMode)
+            static_cast<HandheldGpu *>(data)->Release();
+    }
+
+    void Release()
+    {
+        attempted = false;
+        if (!opened) return;
+        checkAt = 0;
+        if (temporary)
+        {
+            ClockContext context{};
+            Result result = serviceDispatchOut(&clockManager, 2, context);
+            // The reported override can still be zero before the manager's
+            // first polling tick. Cancel that outstanding request as well.
+            if (R_FAILED(result) || !context.overrides[1] || context.overrides[1] == temporary)
+                result = Override(0);
+            LOG_INFO("CORE", "GPU manager release: observed=%u temporary=%u rc=0x%x",
+                     context.overrides[1], temporary, result);
+            temporary = 0;
+        }
+        if (serviceIsActive(&clockManager)) serviceClose(&clockManager);
+        u32 current = 0;
+        Result rc = clkrstGetClockRate(&session, &current);
+        if (applied && (R_FAILED(rc) || current == applied))
+        {
+            rc = clkrstSetClockRate(&session, previous);
+            if (R_SUCCEEDED(rc)) rc = clkrstGetClockRate(&session, &current);
+            LOG_INFO("CORE", "GPU clock restore: target=%u read=%u rc=0x%x", previous, current, rc);
+        }
+        else if (applied)
+            LOG_INFO("CORE", "GPU clock changed externally to %u, leaving it intact", current);
+        clkrstCloseSession(&session);
+        clkrstExit();
+        previous = applied = 0;
+        opened = false;
+    }
+
+public:
+    void Start() { appletHook(&cookie, Notify, this); }
+    void Stop() { appletUnhook(&cookie); Release(); }
+
+    void Update(bool playing)
+    {
+        if (!playing || appletGetFocusState() != AppletFocusState_InFocus ||
+            appletGetOperationMode() != AppletOperationMode_Handheld)
+        {
+            Release();
+            return;
+        }
+        if (attempted)
+        {
+            if (checkAt && armGetSystemTick() >= checkAt)
+            {
+                u32 rate = 0;
+                const Result status = clkrstGetClockRate(&session, &rate);
+                LOG_INFO("CORE", "GPU clock sustained: read=%u rc=0x%x", rate, status);
+                checkAt = 0;
+            }
+            return;
+        }
+        attempted = true;
+        const char *profile = wo_option("n64_gpu_profile", "system");
+        const u32 cap = !strcmp(profile, "460") ? 460800000u :
+                        !strcmp(profile, "768") ? 768000000u :
+                        !strcmp(profile, "max") ? 921000000u : 0;
+        if (!cap || !hosversionAtLeast(8, 0, 0)) return;
+        Result rc = clkrstInitialize();
+        if (R_FAILED(rc))
+        {
+            LOG_WARN("CORE", "GPU clock service unavailable: 0x%x", rc);
+            return;
+        }
+        rc = clkrstOpenSession(&session, PcvModuleId_GPU, 3);
+        if (R_FAILED(rc))
+        {
+            LOG_WARN("CORE", "GPU clock session unavailable: 0x%x", rc);
+            clkrstExit();
+            return;
+        }
+        opened = true;
+        u32 rates[64]{};
+        s32 count = 0;
+        PcvClockRatesListType type = PcvClockRatesListType_Invalid;
+        rc = clkrstGetClockRate(&session, &previous);
+        if (R_SUCCEEDED(rc) && previous)
+            rc = clkrstGetPossibleClockRates(&session, rates, 64, &type, &count);
+        u32 target = 0;
+        if (R_SUCCEEDED(rc) && type == PcvClockRatesListType_Discrete && count > 0 && count <= 64)
+            for (int i = 0; i < count; ++i)
+                if (rates[i] <= cap && rates[i] > target) target = rates[i];
+        u32 current = previous;
+        if (previous && target > previous && !RequestManaged(target))
+        {
+            rc = clkrstSetClockRate(&session, target);
+            if (R_SUCCEEDED(rc))
+            {
+                applied = target;
+                rc = clkrstGetClockRate(&session, &current);
+            }
+        }
+        checkAt = armGetSystemTick() + armGetSystemTickFreq() * 3;
+        LOG_INFO("CORE", "GPU clock: cap=%u initial=%u target=%u read=%u rates=%d rc=0x%x",
+                 cap, previous, target, current, count, rc);
+    }
+};
+#endif
 
 static void GetDisplayResolution(int &w, int &h)
 {
@@ -404,15 +599,21 @@ static bool ShowControllerOrder()
 static bool InitSDL()
 {
     LOG_INFO("HOME", "Starting initialization...");
-    if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0)
+    Uint32 flags = SDL_INIT_TIMER | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK;
+#ifndef WOPLAY_TICO
+    flags |= SDL_INIT_AUDIO;
+#endif
+    if (SDL_Init(flags) != 0)
     {
         LOG_ERROR("HOME", "SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+#ifndef WOPLAY_TICO
     if (Mix_OpenAudio(44100, AUDIO_S16SYS, 2, 1024) < 0)
         LOG_ERROR("AUDIO", "Mix_OpenAudio failed: %s", Mix_GetError());
     else
         LOG_INFO("AUDIO", "SDL_mixer initialized");
+#endif
     return true;
 }
 
@@ -1019,10 +1220,18 @@ static void ApplySettingsToCore()
 {
     if (!g_core)
         return;
+#ifdef WOPLAY_TICO
+    std::lock_guard<std::mutex> lock(g_pendingMutex);
+    OverlayConfig::ApplyToCore([](const std::string &key, const std::string &value) {
+        g_pendingOptions[key] = value;
+    });
+    g_optionsPending.store(true, std::memory_order_release);
+#else
     OverlayConfig::ApplyToCore([](const std::string &key, const std::string &value) {
         g_core->SetOption(key, value);
     });
     g_core->ApplyOptions();
+#endif
 }
 
 static std::string TrFormat(const char *key, int value)
@@ -1219,9 +1428,9 @@ static void RunMenuAction()
     }
 }
 
-static void UpdateHud(float deltaTime)
+static void UpdateHud(float deltaTime, bool fresh = true)
 {
-    g_hudFrames++;
+    if (fresh) ++g_hudFrames;
     g_hudSeconds += deltaTime;
     if (g_hudSeconds >= 0.5f)
     {
@@ -1808,8 +2017,14 @@ static ImVec4 ComputeGameRect(ImVec2 displaySize)
     const int width = g_core ? g_core->GetFrameWidth() : 640;
     const int height = g_core ? g_core->GetFrameHeight() : 480;
     const float aspectRatio = g_core ? g_core->GetAspectRatio() : 4.0f / 3.0f;
+#ifdef WOPLAY_TICO
+    // The pause menu updates the active profile, not the launch-time overlay copy.
+    const std::string_view mode = wo_option("display_mode", "Display");
+    const std::string_view size = wo_option("display_size", "4:3");
+#else
     const std::string mode = OverlayConfig::GetConfigValue("display_mode", "Display");
     const std::string size = OverlayConfig::GetConfigValue("display_size", "4:3");
+#endif
 
     const float baseW = width > 0 ? static_cast<float>(width) : 640.0f;
     const float baseH = height > 0 ? static_cast<float>(height) : 480.0f;
@@ -1902,7 +2117,14 @@ static void DrawGame(GameCommandBuffer cmd, ImDrawList *dl, ImVec2 displaySize, 
         const float ar = g_core->GetAspectRatio();
         const ImTextureID tex = g_chain->Process(cmd, (uint32_t)rect.z, (uint32_t)rect.w, ar, g_core->GetFPS());
         if (tex != ImTextureID_Invalid)
+        {
+            const bool direct = g_chain->DirectSource();
+            if (direct)
+                dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerNearest, nullptr);
             dl->AddImage(tex, p0, p1);
+            if (direct)
+                dl->AddCallback(ImGui::GetPlatformIO().DrawCallback_SetSamplerLinear, nullptr);
+        }
         return;
     }
 #else
@@ -1952,8 +2174,10 @@ static void Present(const PostedFrame *frame, bool newFrame)
         cmd = frame ? TicoVulkan::BeginFrame(frame->slot) : TicoVulkan::BeginFrame();
         VkImage image;
         VkImageLayout layout;
-        if (cmd && frame && newFrame && g_chain && TicoVulkan::CoreImage(frame->slot, image, layout))
-            g_chain->SetSourceImage(image, layout, frame->width, frame->height);
+        VkImageView view = VK_NULL_HANDLE;
+        if (cmd && frame && newFrame && g_chain &&
+            TicoVulkan::CoreImage(frame->slot, image, layout, view, frame->width, frame->height))
+            g_chain->SetSourceImage(image, layout, frame->width, frame->height, view);
         ApplyShaderPreset();
     }
     else
@@ -1968,7 +2192,23 @@ static void Present(const PostedFrame *frame, bool newFrame)
     if (overlayAbove && overlayTexture != ImTextureID_Invalid)
         ImGui::GetBackgroundDrawList()->AddImage(overlayTexture, {0,0}, displaySize);
 #endif
+#ifdef WOPLAY_TICO
+    // The UI's fixed animation step is not a clock, and a repeat is not a new VI.
+    static auto lastHudTime = std::chrono::steady_clock::now();
+    const auto hudNow = std::chrono::steady_clock::now();
+    if (g_menuOpen)
+    {
+        g_hudFrames = 0;
+        g_hudSeconds = 0;
+    }
+    else
+    {
+        UpdateHud(std::chrono::duration<float>(hudNow - lastHudTime).count(), newFrame);
+    }
+    lastHudTime = hudNow;
+#else
     UpdateHud(io.DeltaTime);
+#endif
     ImGuiOverlay::Draw(g_core.get(), displaySize.x, displaySize.y, io.DeltaTime);
     DrawOSD();
     ImGui::Render();
@@ -2311,11 +2551,15 @@ extern "C" void parallel_rsp_release_jit(void);
 // the USB drives') faults in code that is no longer there.
 [[noreturn]] static void ShutdownAndLeave()
 {
+#ifdef WOPLAY_TICO
+    g_audio.Shutdown();
+#else
     LOG_INFO("HOME", "cleanup: audio, callbacks=%llu, stalls=%llu",
              (unsigned long long)g_audio.GetConsumerCalls(), (unsigned long long)g_audio.GetStallCount());
     g_audio.Shutdown();
     LOG_DEBUG("HOME", "cleanup: mixer detached");
     Mix_CloseAudio();
+#endif
 
     CloseControllers();
     LOG_INFO("HOME", "cleanup: renderer");
@@ -2431,8 +2675,13 @@ int main(int argc, char *argv[])
     }
     g_lastOperationMode = 255;
 
+#ifdef WOPLAY_TICO
+    if (!g_audio.Init())
+        LOG_WARN("HOME", "Audio output unavailable");
+#else
     if (!g_audio.Init(g_audioDevice))
         LOG_WARN("HOME", "TicoAudio init failed");
+#endif
 
     bool started = false;
     if (!g_standalone)
@@ -2545,6 +2794,13 @@ int main(int argc, char *argv[])
     bool haveFrame = false;
     PostedFrame shown;
     uint64_t shownSerial = 0;
+#ifdef WOPLAY_TICO
+    auto sampleStart = std::chrono::steady_clock::now();
+    unsigned advances = 0, repeats = 0;
+    unsigned missedHandoffs = 0;
+    HandheldGpu gpu;
+    gpu.Start();
+#endif
 
     while (g_running)
     {
@@ -2577,8 +2833,15 @@ int main(int argc, char *argv[])
             g_core->WriteChangedSaves();
 
         const bool paused = g_menuOpen || !g_core;
+#ifdef WOPLAY_TICO
+        gpu.Update(!paused);
+#endif
         if (paused)
         {
+#ifdef WOPLAY_TICO
+            sampleStart = std::chrono::steady_clock::now();
+            advances = repeats = 0;
+#endif
             // the emulator stays blocked on the frame it posted; keep the
             // RetroAchievements session alive and show the last frame
             if (g_core)
@@ -2613,7 +2876,14 @@ int main(int argc, char *argv[])
         for (int i = 0; i < take; i++)
         {
             PostedFrame posted;
-            if (!PeekFrame(posted, std::chrono::milliseconds(20)))
+            // A second present of the previous frame can cost another vblank.
+            // Wake on handoff as usual, but allow a slow VI to finish first.
+#ifdef WOPLAY_TICO
+            constexpr auto frameWait = std::chrono::milliseconds(42);
+#else
+            constexpr auto frameWait = std::chrono::milliseconds(20);
+#endif
+            if (!PeekFrame(posted, frameWait))
                 break;
             if (i + 1 < take)
             {
@@ -2623,6 +2893,19 @@ int main(int argc, char *argv[])
             shown = posted;
             haveFrame = took = true;
         }
+#ifdef WOPLAY_TICO
+        // Still pump input on timeouts. PAL cadence holds (take == 0) are intentional.
+        // A slow RDP submission can just miss the timeout. Allow two
+        // more input polls before enqueueing another full-screen draw
+        // ahead of it. Keep the repeat path for genuinely stalled frames.
+        if (take && !took && haveFrame)
+        {
+            if (!strcmp(wo_option("mupen64plus-FrameDuping", "True"), "False") ||
+                ++missedHandoffs < 3)
+                continue;
+        }
+        missedHandoffs = 0;
+#endif
         // a frame held by the menu comes back here once, not as a new one
         const bool fresh = took && shown.serial != shownSerial;
         Present(haveFrame ? &shown : nullptr, fresh);
@@ -2634,6 +2917,16 @@ int main(int argc, char *argv[])
 
 #ifdef WOPLAY_TICO
         wo_game_frame(!g_menuOpen && haveFrame);
+        if (fresh) ++advances;
+        else ++repeats;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - sampleStart).count();
+        if (elapsed >= 2000)
+        {
+            LOG_INFO("CORE", "video: %u new, %u repeats in %lld ms", advances, repeats, (long long)elapsed);
+            sampleStart = now;
+            advances = repeats = 0;
+        }
 #endif
         if (g_offerResume && fresh)
             OfferResume();
@@ -2651,6 +2944,9 @@ int main(int argc, char *argv[])
         }
     }
 
+#ifdef WOPLAY_TICO
+    gpu.Stop();
+#endif
     LOG_INFO("HOME", "Starting cleanup...");
     // schedule the next program while libnx's environment is still intact
     if (g_exitToTico)

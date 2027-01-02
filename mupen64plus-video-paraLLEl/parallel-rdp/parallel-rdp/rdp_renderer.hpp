@@ -114,6 +114,10 @@ public:
 
 	// setup may be mutated to apply various fixups to triangle setup.
 	void draw_flat_primitive(TriangleSetup &setup);
+#ifdef __SWITCH__
+	bool try_fill_rows(const TriangleSetup &setup);
+	void log_pass_counts();
+#endif
 	void draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup &attr);
 
 	void set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt);
@@ -202,6 +206,7 @@ private:
 		uint32_t deduced_height = 0;
 		FBFormat fmt = FBFormat::I8;
 		bool depth_write_pending = false;
+		bool depth_test_pending = false;
 		bool color_write_pending = false;
 	} fb;
 
@@ -318,6 +323,10 @@ private:
 	uint32_t base_primitive_index = 0;
 	unsigned pending_render_passes = 0;
 	unsigned pending_render_passes_upscaled = 0;
+	unsigned fast_fills = 0, color_only_pre = 0, upload_only = 0;
+#ifdef __SWITCH__
+	unsigned counted_frames = 0;
+#endif
 	unsigned pending_primitives = 0;
 	unsigned pending_primitives_upscaled = 0;
 

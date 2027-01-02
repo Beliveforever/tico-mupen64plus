@@ -278,6 +278,14 @@ static void apply_controller_options(void)
    tico_m64p_input_set_paks(paks);
 }
 
+static void apply_timing_and_tlb(void)
+{
+   const char *vi = opt(CORE_NAME "-virefresh");
+   CountPerScanlineOverride = (!vi || !strcmp(vi, "Auto")) ? 0 : (uint32_t)atoi(vi);
+   const char *tlb = opt(CORE_NAME "-IgnoreTLBExceptions");
+   IgnoreTLBExceptions = !tlb ? 0 : !strcmp(tlb, "OnlyNotEnabled") ? 1 : !strcmp(tlb, "AlwaysIgnoreTLB") ? 2 : 0;
+}
+
 /* Read once, before the ROM opens: everything the plugins only look at when
  * they start. */
 static void apply_startup_options(void)
@@ -312,8 +320,7 @@ static void apply_startup_options(void)
    MultiSampling = opt_int(CORE_NAME "-MultiSampling", 0);
    EnableFrameDuping = opt_flag(CORE_NAME "-FrameDuping", "False", 1);
    EnableFullspeed = opt_is(CORE_NAME "-Framerate", "Fullspeed") ? 1 : 0;
-   v = opt(CORE_NAME "-virefresh");
-   CountPerScanlineOverride = (!v || !strcmp(v, "Auto")) ? 0 : (uint32_t)atoi(v);
+   apply_timing_and_tlb();
    EnableLODEmulation = opt_flag(CORE_NAME "-EnableLODEmulation", "False", 1);
    EnableFBEmulation = opt_flag(CORE_NAME "-EnableFBEmulation", "False", 1);
    v = opt(CORE_NAME "-EnableN64DepthCompare");
@@ -411,8 +418,6 @@ static void apply_startup_options(void)
    OverscanRight = opt_int(CORE_NAME "-OverscanRight", 0);
    OverscanBottom = opt_int(CORE_NAME "-OverscanBottom", 0);
    ForceDisableExtraMem = opt_flag(CORE_NAME "-ForceDisableExtraMem", "False", 0);
-   v = opt(CORE_NAME "-IgnoreTLBExceptions");
-   IgnoreTLBExceptions = !v ? 0 : !strcmp(v, "OnlyNotEnabled") ? 1 : !strcmp(v, "AlwaysIgnoreTLB") ? 2 : 0;
 }
 
 #ifdef HAVE_PARALLEL_RDP
@@ -425,7 +430,12 @@ static bool parallel_bool(const char *key, bool fallback)
 static void apply_parallel_options(void)
 {
    const char *v;
-   parallel_set_synchronous_rdp(parallel_bool(CORE_NAME "-parallel-rdp-synchronous", true));
+#ifdef WOPLAY_TICO
+   const bool default_sync = false;
+#else
+   const bool default_sync = true;
+#endif
+   parallel_set_synchronous_rdp(parallel_bool(CORE_NAME "-parallel-rdp-synchronous", default_sync));
    v = opt(CORE_NAME "-parallel-rdp-overscan");
    parallel_set_overscan_crop(v ? (unsigned)strtol(v, NULL, 0) : 0);
    parallel_set_divot_filter(parallel_bool(CORE_NAME "-parallel-rdp-divot-filter", true));
@@ -433,11 +443,14 @@ static void apply_parallel_options(void)
    parallel_set_vi_aa(parallel_bool(CORE_NAME "-parallel-rdp-vi-aa", true));
    parallel_set_vi_scale(parallel_bool(CORE_NAME "-parallel-rdp-vi-bilinear", true));
    parallel_set_dither_filter(parallel_bool(CORE_NAME "-parallel-rdp-dither-filter", true));
-   v = opt(CORE_NAME "-parallel-rdp-upscaling");
-   parallel_set_upscaling(v ? (unsigned)strtol(v, NULL, 0) : 1,
-                          parallel_bool(CORE_NAME "-parallel-rdp-super-sampled-read-back", false));
-   parallel_set_super_sampled_read_back_dither(
-      parallel_bool(CORE_NAME "-parallel-rdp-super-sampled-read-back-dither", true));
+   if (!s_rom_open)
+   {
+      v = opt(CORE_NAME "-parallel-rdp-upscaling");
+      parallel_set_upscaling(v ? (unsigned)strtol(v, NULL, 0) : 1,
+                             parallel_bool(CORE_NAME "-parallel-rdp-super-sampled-read-back", false));
+      parallel_set_super_sampled_read_back_dither(
+         parallel_bool(CORE_NAME "-parallel-rdp-super-sampled-read-back-dither", true));
+   }
    v = opt(CORE_NAME "-parallel-rdp-downscaling");
    parallel_set_downscaling_steps(!v ? 0 : !strcmp(v, "1/2") ? 1 : !strcmp(v, "1/4") ? 2 : !strcmp(v, "1/8") ? 3 : 0);
    parallel_set_native_texture_lod(parallel_bool(CORE_NAME "-parallel-rdp-native-texture-lod", false));
@@ -448,6 +461,17 @@ static void apply_parallel_options(void)
 
 void tico_m64p_apply_options(void)
 {
+#ifdef WOPLAY_TICO
+   if (s_rom_open)
+   {
+      apply_timing_and_tlb();
+      parallel_rsp_hle_audio = !opt_is(CORE_NAME "-parallel-rsp-hle-audio", "False");
+      tico_m64p_log(TICO_LOG_INFO, "Live options: VI=%u TLB=%u HLE audio=%d sync=%d crop=%u\n",
+                    CountPerScanlineOverride, IgnoreTLBExceptions, parallel_rsp_hle_audio,
+                    parallel_bool(CORE_NAME "-parallel-rdp-synchronous", false),
+                    opt_int(CORE_NAME "-parallel-rdp-overscan", 0));
+   }
+#endif
 #ifdef HAVE_PARALLEL_RDP
    if (s_renderer == TICO_M64P_RENDERER_PARALLEL)
       apply_parallel_options();
@@ -626,12 +650,32 @@ bool tico_m64p_rom_is_pal(void)
    return ROM_PARAMS.systemtype == SYSTEM_PAL;
 }
 
+#ifdef HAVE_LIBNX
+/* All worker threads inherit the creator's affinity. Ask the kernel which
+ * cores this title may use before moving a worker off the emulation core. */
+void tico_schedule_worker(const char *role, int preferred, unsigned allowed)
+{
+   u64 enabled = 0;
+   Result rc = svcGetInfo(&enabled, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+   unsigned mask = (unsigned)enabled & allowed;
+   if (R_SUCCEEDED(rc) && mask)
+   {
+      if (!(mask & (1u << preferred)))
+         preferred = __builtin_ctz(mask);
+      rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, mask);
+   }
+   s32 ideal = -1;
+   u64 actual = 0;
+   svcGetThreadCoreMask(&ideal, &actual, CUR_THREAD_HANDLE);
+   tico_m64p_log(TICO_LOG_INFO, "CPU %s: process=0x%x affinity=0x%x preferred=%d running=%u rc=0x%x\n",
+                 role, (unsigned)enabled, (unsigned)actual, ideal, svcGetCurrentProcessorNumber(), rc);
+}
+#endif
+
 static void pin_to_core(int core)
 {
 #ifdef HAVE_LIBNX
-   Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
-   if (R_FAILED(rc))
-      tico_m64p_log(TICO_LOG_WARN, "could not pin the emulation thread to core %d (0x%x)\n", core, rc);
+   tico_schedule_worker("R4300", core, 1u << core);
 #else
    (void)core;
 #endif

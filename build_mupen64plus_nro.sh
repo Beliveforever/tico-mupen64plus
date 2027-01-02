@@ -131,7 +131,7 @@ fi
 echo "--- Step 4: frontend ---"
 if [ -n "${WOPLAY_NATIVE_BUILD:-}" ]; then
     BUILD_DIR="$ROOT_DIR/build/wo-switch"
-    APP_VERSION=1.0.3
+    APP_VERSION=1.0.4
     APP_NAME="WoPlay Mupen64Plus"
 else
     rm -rf "$BUILD_DIR"

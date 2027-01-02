@@ -20,6 +20,9 @@
 #include <json.hpp>
 
 #include "TicoLogger.h"
+#ifdef WOPLAY_TICO
+#include "../../woplay-sdk/tools/cores/native/native_game.h"
+#endif
 
 namespace SwitchFrontend::TicoConfig {
 namespace {
@@ -344,6 +347,12 @@ public:
     }
 
     std::string GetConfigValue(std::string_view key, std::string_view default_value) const {
+#ifdef WOPLAY_TICO
+        // WoPlay has already resolved defaults, profile and per-game overrides.
+        // The legacy file snapshot may predate the last change in the pause menu.
+        if (const char* value = wo_option(std::string(key).c_str(), nullptr))
+            return value;
+#endif
         if (UsesGameLayer(key)) {
             const auto game_it = game_root.find(std::string(key));
             if (game_it != game_root.end() && !game_it->is_object() && !game_it->is_array()) {
